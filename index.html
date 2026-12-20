@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-app-state="booting">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#071116">
+  <title>校园寻宝：星图谜踪 · M0-1 空校园场景</title>
+  <link rel="icon" href="data:,">
+  <style>
+    :root {
+      color-scheme: dark;
+      --ink: #f1f7f5;
+      --muted: #9fb9b3;
+      --accent: #8fe3c2;
+      --line: rgba(182, 225, 212, 0.17);
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html,
+    body {
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      overflow: hidden;
+      background: #071116;
+    }
+
+    body {
+      -webkit-font-smoothing: antialiased;
+      color: var(--ink);
+      font-family: "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+    }
+
+    [hidden] {
+      display: none !important;
+    }
+
+    #app {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      isolation: isolate;
+      background: radial-gradient(circle at 50% 36%, #1a3a3d 0%, #071116 68%);
+    }
+
+    #game-canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      outline: none;
+      touch-action: none;
+    }
+
+    .scene-title {
+      position: absolute;
+      top: 22px;
+      left: 50%;
+      z-index: 4;
+      width: min(92vw, 780px);
+      margin: 0;
+      padding: 14px 28px 15px;
+      border: 1px solid rgba(255, 241, 200, 0.22);
+      border-radius: 18px;
+      background: linear-gradient(180deg, rgba(8, 24, 35, 0.58), rgba(8, 24, 35, 0.28));
+      box-shadow: 0 12px 40px rgba(0, 20, 30, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+      -webkit-backdrop-filter: blur(8px);
+      backdrop-filter: blur(8px);
+      text-align: center;
+      transform: translateX(-50%);
+      pointer-events: none;
+      animation: title-arrive 0.7s ease both;
+    }
+
+    .scene-title__eyebrow {
+      margin: 0 0 7px;
+      color: #f7d88b;
+      font-size: clamp(10px, 1.15vw, 12px);
+      font-weight: 600;
+      letter-spacing: 0.28em;
+      text-indent: 0.28em;
+    }
+
+    .scene-title__heading {
+      margin: 0;
+      color: #fffaf0;
+      font-family: "STZhongsong", "Songti SC", "SimSun", "Noto Serif SC", "Source Han Serif SC", serif;
+      font-size: clamp(24px, 3.6vw, 45px);
+      font-weight: 700;
+      line-height: 1.2;
+      letter-spacing: 0.12em;
+      text-indent: 0.12em;
+      text-shadow: 0 2px 18px rgba(0, 0, 0, 0.35);
+    }
+
+    .overlay {
+      position: absolute;
+      inset: 0;
+      z-index: 10;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 18px;
+      padding: 24px;
+      text-align: center;
+    }
+
+    .overlay--loading {
+      background: radial-gradient(circle at 50% 40%, #163337 0%, #071116 68%);
+      color: var(--muted);
+      font-size: 13px;
+      letter-spacing: 0.16em;
+    }
+
+    .loading-ring {
+      width: 42px;
+      height: 42px;
+      border: 2px solid rgba(167, 220, 204, 0.16);
+      border-top-color: var(--accent);
+      border-radius: 50%;
+      box-shadow: 0 0 24px rgba(143, 227, 194, 0.16);
+      animation: loading-spin 1.05s linear infinite;
+    }
+
+    .loading-text {
+      margin: 0;
+    }
+
+    .overlay--error {
+      background: rgba(4, 10, 14, 0.9);
+      -webkit-backdrop-filter: blur(6px);
+      backdrop-filter: blur(6px);
+    }
+
+    .error-card {
+      width: min(540px, 100%);
+      padding: 34px 34px 32px;
+      border: 1px solid var(--line);
+      border-radius: 18px;
+      background: linear-gradient(160deg, rgba(22, 47, 50, 0.94), rgba(9, 20, 25, 0.98));
+      box-shadow: 0 24px 70px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+      text-align: left;
+    }
+
+    .error-kicker {
+      margin: 0 0 10px;
+      color: var(--accent);
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.24em;
+    }
+
+    .error-card h1 {
+      margin: 0 0 14px;
+      font-size: clamp(22px, 3vw, 30px);
+      font-weight: 650;
+      letter-spacing: 0.01em;
+      line-height: 1.25;
+    }
+
+    .error-message {
+      margin: 0 0 14px;
+      padding: 12px 14px;
+      border-left: 3px solid rgba(255, 139, 118, 0.7);
+      border-radius: 0 8px 8px 0;
+      background: rgba(255, 125, 104, 0.08);
+      color: #f3c8bd;
+      font-size: 14px;
+      line-height: 1.65;
+      overflow-wrap: anywhere;
+    }
+
+    .error-hint {
+      margin: 0 0 22px;
+      color: var(--muted);
+      font-size: 13.5px;
+      line-height: 1.75;
+    }
+
+    .retry-button {
+      appearance: none;
+      padding: 10px 20px;
+      border: 1px solid rgba(143, 227, 194, 0.48);
+      border-radius: 999px;
+      background: rgba(143, 227, 194, 0.12);
+      color: #dffbf2;
+      font: inherit;
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      cursor: pointer;
+      transition: background 0.18s ease, border-color 0.18s ease, transform 0.18s ease;
+    }
+
+    .retry-button:hover {
+      border-color: rgba(143, 227, 194, 0.85);
+      background: rgba(143, 227, 194, 0.22);
+    }
+
+    .retry-button:active {
+      transform: translateY(1px);
+    }
+
+    .retry-button:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 3px;
+    }
+
+    @keyframes loading-spin {
+      to {
+        transform: rotate(360deg);
+      }
+    }
+
+    @keyframes title-arrive {
+      from {
+        opacity: 0;
+        transform: translate(-50%, -10px);
+      }
+
+      to {
+        opacity: 1;
+        transform: translate(-50%, 0);
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .loading-ring {
+        animation-duration: 2.4s;
+      }
+
+      .scene-title {
+        animation: none;
+      }
+
+      .retry-button {
+        transition: none;
+      }
+    }
+
+    @media (max-width: 520px) {
+      .scene-title {
+        top: 14px;
+        padding: 11px 18px 13px;
+        border-radius: 14px;
+      }
+
+      .scene-title__eyebrow {
+        letter-spacing: 0.18em;
+        text-indent: 0.18em;
+      }
+
+      .scene-title__heading {
+        letter-spacing: 0.06em;
+        text-indent: 0.06em;
+      }
+
+      .error-card {
+        padding: 26px 22px;
+      }
+    }
+  </style>
+  <script src="lib/three.min.js" defer></script>
+  <script src="src/scene.js" defer></script>
+  <script src="src/main.js" defer></script>
+</head>
+<body>
+  <div id="app">
+    <canvas id="game-canvas" tabindex="0" aria-label="3D 校园场景画布"></canvas>
+
+    <header class="scene-title">
+      <p class="scene-title__eyebrow"><span aria-hidden="true">✦</span> M0-1 · 空校园场景</p>
+      <h1 class="scene-title__heading">校园寻宝：星图谜踪</h1>
+    </header>
+
+    <div id="loading-overlay" class="overlay overlay--loading" role="status" aria-live="polite">
+      <div class="loading-ring" aria-hidden="true"></div>
+      <p class="loading-text">正在加载 3D 校园场景…</p>
+    </div>
+
+    <section id="fatal-error" class="overlay overlay--error" role="alert" aria-live="assertive" hidden>
+      <div class="error-card">
+        <p class="error-kicker">CAMPUS SCAFFOLD</p>
+        <h1>3D 场景启动失败</h1>
+        <p id="fatal-error-message" class="error-message">发生了未知错误。</p>
+        <p class="error-hint">请确认浏览器已启用 WebGL（硬件加速），并通过本地静态 HTTP 服务打开本页面。</p>
+        <button id="retry-button" class="retry-button" type="button">重新加载</button>
+      </div>
+    </section>
+
+    <noscript>
+      <div class="overlay overlay--error">
+        <div class="error-card">
+          <h1>需要启用 JavaScript</h1>
+          <p class="error-message">本页面是 Three.js 实时 3D 场景，需要 JavaScript 才能运行。</p>
+        </div>
+      </div>
+    </noscript>
+  </div>
+</body>
+</html>
