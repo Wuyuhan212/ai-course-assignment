@@ -1,30 +1,29 @@
 /*
- * src/player.js — player actor + placeholder camera rig (M1-1).
+ * src/player.js — player actor + placeholder camera rig (M1-1 / M1-2).
  *
  * Classic script (no import/export/fetch). src/main.js attaches it with a
  * same-origin script element and waits for it before booting. Exposes
  * window.CampusPlayer.createModule().
  *
  * The character model and its code-driven idle/walk animation live in
- * src/character.js (window.CampusCharacter); this file owns:
+ * src/character.js (window.CampusCharacter); collision + boundary sliding live
+ * in src/collision.js (window.CampusCollision); this file owns:
  *   - W/A/S/D + arrow keys relative to the horizontal camera facing
  *   - delta-time movement, normalized diagonals, cleared keys on blur / tab hide
- *   - the temporary rectangle clamp and pass-through resolveMove seam (M1-2)
+ *   - calling the collision resolver (M1-2) and driving the idle/walk animation
  *   - the direct elevated-back placeholder camera; drag to orbit, wheel to zoom (M1-3)
  *   - frame-rate-independent smooth turning toward the movement direction (M1-1)
- * There is deliberately NO building/water collision or camera damping / obstacle
- * avoidance here — those belong to M1-2 / M1-3 and replace the seams below.
+ * There is deliberately NO camera damping / obstacle avoidance here — that is
+ * M1-3 and replaces the seam below.
  *
- * TODO(M1-2) resolveMove(): replace the pass-through with collision + boundary
- *            sliding built from window.CampusData. The signature
- *            resolveMove(currentX, currentZ, deltaX, deltaZ) -> { x, z } stays.
  * TODO(M1-3) createCameraRig(): replace with the damped, obstacle-aware camera.
  *            Keep rig.yaw / rig.pitch / rig.distance and update(delta, focus).
  *
  * Stable handles for later modules (attached on context by init()):
- *   context.player       player    { root, position, heading, moving, config, character, getState() }
+ *   context.player       player    { root, position, heading, moving, config, character, collision, getState() }
  *   context.playerCamera cameraRig { yaw, pitch, distance, update(delta, focus) }
  *   context.playerInput  input     { isDown(code), getAxes(), clear() }
+ *   context.playerCollision collision { isFree, resolveMove, setDebug, updateDebug, ... }
  * M0-2 gray-box data and src/scene.js are not modified or rebuilt here.
  *
  * Third-person readability: the M0-2 label sprites were authored for the distant
@@ -43,7 +42,7 @@
     spawnX: 59,             // east side of 图书馆前广场 (centre 57/41, radius 6)
     spawnZ: 38.5,           // 3.5 units from the future npc-librarian start
     spawnHeading: 2.7917,   // faces initial camera-forward (north-north-east)
-    bodyRadius: 0.78        // placeholder silhouette radius (no collision yet)
+    bodyRadius: 0.55        // M1-2 collision circle radius (keeps roads/chests reachable)
   });
 
   var CAMERA_CONFIG = Object.freeze({
@@ -337,10 +336,17 @@
 
   /* ------------------------------------------------------------ player actor */
 
-  function createPlayerActor(THREE, scene, bounds) {
+  function createPlayerActor(THREE, scene, data) {
     var characterFactory = global.CampusCharacter;
     if (!characterFactory || typeof characterFactory.create !== 'function') {
       throw new Error('角色模块 src/character.js 未加载。');
+    }
+    var collisionFactory = global.CampusCollision;
+    if (!collisionFactory || typeof collisionFactory.create !== 'function') {
+      throw new Error('碰撞模块 src/collision.js 未加载。');
+    }
+    if (!data || !data.bounds) {
+      throw new Error('玩家碰撞缺少校园布局数据。');
     }
 
     var root = new THREE.Group();
@@ -349,6 +355,7 @@
     root.rotation.y = PLAYER_CONFIG.spawnHeading;
     root.userData = { kind: 'player', milestone: 'M1-1', temporary: false };
 
+    var collision = collisionFactory.create(THREE, scene, data, PLAYER_CONFIG.bodyRadius);
     var character = characterFactory.create(THREE);
     var visual = character.group;
     root.add(visual);
@@ -359,26 +366,15 @@
     var targetHeading = PLAYER_CONFIG.spawnHeading;
 
     var mapBounds = null;
-    if (bounds && isFinite(bounds.minX) && isFinite(bounds.maxX) && isFinite(bounds.minZ) && isFinite(bounds.maxZ)) {
-      mapBounds = Object.freeze({ minX: bounds.minX, maxX: bounds.maxX, minZ: bounds.minZ, maxZ: bounds.maxZ });
+    if (data.bounds && isFinite(data.bounds.minX) && isFinite(data.bounds.maxX) &&
+        isFinite(data.bounds.minZ) && isFinite(data.bounds.maxZ)) {
+      mapBounds = Object.freeze({ minX: data.bounds.minX, maxX: data.bounds.maxX, minZ: data.bounds.minZ, maxZ: data.bounds.maxZ });
     }
 
-    // TODO(M1-2): pass-through only — NO building/water collision, NO sliding yet.
-    // Replace the body with real resolution and keep this signature.
+    // M1-2: building / water / campus-edge collision and wall sliding are owned
+    // by src/collision.js; keep the resolveMove seam signature for later reuse.
     function resolveMove(currentX, currentZ, deltaX, deltaZ) {
-      return { x: currentX + deltaX, z: currentZ + deltaZ };
-    }
-
-    // TODO(M1-2): temporary safety leash, not the final boundary/collision system.
-    // Clamping to the M0-2 data.bounds rectangle keeps the player (and therefore
-    // the camera) on the campus board. Buildings, water and the irregular campus
-    // outline are intentionally NOT collision-checked yet.
-    function clampToMapExtents(x, z) {
-      if (!mapBounds) return { x: x, z: z };
-      return {
-        x: clamp(x, mapBounds.minX, mapBounds.maxX),
-        z: clamp(z, mapBounds.minZ, mapBounds.maxZ)
-      };
+      return collision.resolveMove(currentX, currentZ, deltaX, deltaZ);
     }
 
     // Shortest-path, framerate-independent turn toward the current move heading.
@@ -415,7 +411,6 @@
       var beforeX = root.position.x;
       var beforeZ = root.position.z;
       var next = resolveMove(root.position.x, root.position.z, worldX * distance, worldZ * distance);
-      next = clampToMapExtents(next.x, next.z);
       root.position.x = next.x;
       root.position.z = next.z;
       targetHeading = Math.atan2(worldX, worldZ);
@@ -433,6 +428,10 @@
         moving: moving && actualSpeed > 0.01,
         referenceSpeed: PLAYER_CONFIG.moveSpeed
       });
+    }
+
+    function updateCollisionDebug() {
+      collision.updateDebug(root.position.x, root.position.z);
     }
 
     function setPosition(x, z) {
@@ -459,12 +458,14 @@
     function dispose() {
       scene.remove(root);
       character.dispose();
+      collision.dispose();
     }
 
     return {
       root: root,
       visual: visual,
       character: character,
+      collision: collision,
       config: PLAYER_CONFIG,
       mapBounds: mapBounds,
       get position() { return root.position; },
@@ -474,6 +475,7 @@
       setPosition: setPosition,
       step: step,
       updateVisual: updateVisual,
+      updateCollisionDebug: updateCollisionDebug,
       dispose: dispose
     };
   }
@@ -534,6 +536,21 @@
     '  text-align: center;',
     '}',
     '.campus-player-hint__sep { color: rgba(182, 225, 212, 0.42); }',
+    '.campus-player-hint__toggle {',
+    '  display: inline-flex;',
+    '  align-items: center;',
+    '  gap: 5px;',
+    '  pointer-events: auto;',
+    '  cursor: pointer;',
+    '  white-space: nowrap;',
+    '}',
+    '.campus-player-hint__toggle input {',
+    '  width: 13px;',
+    '  height: 13px;',
+    '  margin: 0;',
+    '  accent-color: #8fe3c2;',
+    '  cursor: pointer;',
+    '}',
     '@media (max-width: 520px) {',
     '  .campus-player-hint {',
     '    bottom: 12px;',
@@ -556,17 +573,21 @@
     hint.id = 'campus-player-hint';
     hint.className = 'campus-player-hint';
     hint.setAttribute('role', 'note');
-    hint.setAttribute('aria-label', '操作提示：W A S D 或方向键移动，鼠标拖动环绕，滚轮缩放');
+    hint.setAttribute('aria-label', '操作提示：W A S D 或方向键移动，鼠标拖动环绕，滚轮缩放，可勾选碰撞体调试显示');
     hint.innerHTML =
-      '<span class="campus-player-hint__stage">M1-1 低模主角</span>' +
+      '<span class="campus-player-hint__stage">M1-2 碰撞与边界</span>' +
       '<span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> / <kbd>方向键</kbd> 移动</span>' +
       '<span class="campus-player-hint__sep" aria-hidden="true">·</span>' +
       '<span>鼠标拖动 环绕</span>' +
       '<span class="campus-player-hint__sep" aria-hidden="true">·</span>' +
-      '<span>滚轮 缩放</span>';
+      '<span>滚轮 缩放</span>' +
+      '<span class="campus-player-hint__sep" aria-hidden="true">·</span>' +
+      '<label class="campus-player-hint__toggle" title="显示碰撞体轮廓（默认关闭）">' +
+      '<input type="checkbox" id="campus-collision-debug" aria-label="显示碰撞体调试">碰撞体</label>';
     mount.appendChild(hint);
     return {
       element: hint,
+      collisionToggle: hint.querySelector('#campus-collision-debug'),
       dispose: function () {
         if (hint.parentNode) hint.parentNode.removeChild(hint);
         if (style.parentNode) style.parentNode.removeChild(style);
@@ -582,6 +603,7 @@
       input: null,
       labelAdapter: null,
       hint: null,
+      collisionToggle: null,
       eyebrow: null,
       previousEyebrow: null,
       previousTitle: null,
@@ -595,8 +617,7 @@
         var hint = null;
         try {
           input = createKeyboardInput(global, document);
-          player = createPlayerActor(ctx.THREE, ctx.scene,
-            ctx.scaffold && ctx.scaffold.data ? ctx.scaffold.data.bounds : null);
+          player = createPlayerActor(ctx.THREE, ctx.scene, ctx.scaffold ? ctx.scaffold.data : null);
           rig = createCameraRig(ctx.THREE, ctx.camera, ctx.canvas, global);
           adapter = createLabelAdapter(ctx.scaffold, ctx.camera, ctx.viewport);
           rig.update(0, player.root.position);
@@ -616,16 +637,26 @@
         hooks.input = input;
         hooks.labelAdapter = adapter;
         hooks.hint = hint;
+        hooks.collisionToggle = hint && hint.collisionToggle ? hint.collisionToggle : null;
+        if (hooks.collisionToggle) {
+          hooks.collisionToggle.checked = player.collision.isDebugEnabled();
+          hooks.collisionToggle.onchange = function () {
+            player.collision.setDebug(hooks.collisionToggle.checked);
+            // Release focus so WASD/arrow keys keep driving the player after the click.
+            if (document.activeElement === hooks.collisionToggle) hooks.collisionToggle.blur();
+          };
+        }
         ctx.player = player;
         ctx.playerCamera = rig;
         ctx.playerInput = input;
+        ctx.playerCollision = player.collision;
 
         var eyebrow = document.querySelector('.scene-title__eyebrow');
         hooks.eyebrow = eyebrow;
         hooks.previousEyebrow = eyebrow ? eyebrow.textContent : null;
         hooks.previousTitle = document.title;
-        document.title = '校园寻宝：星图谜踪 · M1-1 低模主角与走路动画';
-        if (eyebrow) eyebrow.textContent = '✦ M1-1 · 低模主角与走路动画';
+        document.title = '校园寻宝：星图谜踪 · M1-2 玩家碰撞与边界';
+        if (eyebrow) eyebrow.textContent = '✦ M1-2 · 玩家碰撞与边界';
       },
 
       update: function (deltaSeconds, elapsedSeconds, ctx) {
@@ -633,6 +664,7 @@
         var axes = hooks.input.getAxes();
         hooks.player.step(deltaSeconds, axes, hooks.cameraRig.yaw);
         hooks.player.updateVisual(deltaSeconds, elapsedSeconds);
+        hooks.player.updateCollisionDebug();
         hooks.cameraRig.update(deltaSeconds, hooks.player.root.position);
         hooks.labelAdapter.update();
       },
@@ -649,6 +681,8 @@
         if (hooks.input) hooks.input.dispose();
         if (hooks.cameraRig) hooks.cameraRig.dispose();
         if (hooks.labelAdapter) hooks.labelAdapter.restore();
+        if (hooks.collisionToggle) hooks.collisionToggle.onchange = null;
+        if (ctx.playerCollision && hooks.player && ctx.playerCollision === hooks.player.collision) ctx.playerCollision = null;
         if (hooks.player) hooks.player.dispose();
         if (hooks.hint) hooks.hint.dispose();
         if (hooks.eyebrow) hooks.eyebrow.textContent = hooks.previousEyebrow;
@@ -661,6 +695,7 @@
         hooks.labelAdapter = null;
         hooks.player = null;
         hooks.hint = null;
+        hooks.collisionToggle = null;
         hooks.eyebrow = null;
         hooks.previousEyebrow = null;
         hooks.previousTitle = null;
