@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#071116">
-  <title>校园寻宝 · 3D 场景脚手架</title>
+  <title>校园寻宝：星图谜踪 · M0-1 空校园场景</title>
   <link rel="icon" href="data:,">
   <style>
     :root {
@@ -55,6 +55,47 @@
       height: 100%;
       outline: none;
       touch-action: none;
+    }
+
+    .scene-title {
+      position: absolute;
+      top: 22px;
+      left: 50%;
+      z-index: 4;
+      width: min(92vw, 780px);
+      margin: 0;
+      padding: 14px 28px 15px;
+      border: 1px solid rgba(255, 241, 200, 0.22);
+      border-radius: 18px;
+      background: linear-gradient(180deg, rgba(8, 24, 35, 0.58), rgba(8, 24, 35, 0.28));
+      box-shadow: 0 12px 40px rgba(0, 20, 30, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+      -webkit-backdrop-filter: blur(8px);
+      backdrop-filter: blur(8px);
+      text-align: center;
+      transform: translateX(-50%);
+      pointer-events: none;
+      animation: title-arrive 0.7s ease both;
+    }
+
+    .scene-title__eyebrow {
+      margin: 0 0 7px;
+      color: #f7d88b;
+      font-size: clamp(10px, 1.15vw, 12px);
+      font-weight: 600;
+      letter-spacing: 0.28em;
+      text-indent: 0.28em;
+    }
+
+    .scene-title__heading {
+      margin: 0;
+      color: #fffaf0;
+      font-family: "STZhongsong", "Songti SC", "SimSun", "Noto Serif SC", "Source Han Serif SC", serif;
+      font-size: clamp(24px, 3.6vw, 45px);
+      font-weight: 700;
+      line-height: 1.2;
+      letter-spacing: 0.12em;
+      text-indent: 0.12em;
+      text-shadow: 0 2px 18px rgba(0, 0, 0, 0.35);
     }
 
     .overlay {
@@ -177,9 +218,25 @@
       }
     }
 
+    @keyframes title-arrive {
+      from {
+        opacity: 0;
+        transform: translate(-50%, -10px);
+      }
+
+      to {
+        opacity: 1;
+        transform: translate(-50%, 0);
+      }
+    }
+
     @media (prefers-reduced-motion: reduce) {
       .loading-ring {
         animation-duration: 2.4s;
+      }
+
+      .scene-title {
+        animation: none;
       }
 
       .retry-button {
@@ -188,6 +245,22 @@
     }
 
     @media (max-width: 520px) {
+      .scene-title {
+        top: 14px;
+        padding: 11px 18px 13px;
+        border-radius: 14px;
+      }
+
+      .scene-title__eyebrow {
+        letter-spacing: 0.18em;
+        text-indent: 0.18em;
+      }
+
+      .scene-title__heading {
+        letter-spacing: 0.06em;
+        text-indent: 0.06em;
+      }
+
       .error-card {
         padding: 26px 22px;
       }
@@ -200,6 +273,11 @@
 <body>
   <div id="app">
     <canvas id="game-canvas" tabindex="0" aria-label="3D 校园场景画布"></canvas>
+
+    <header class="scene-title">
+      <p class="scene-title__eyebrow"><span aria-hidden="true">✦</span> M0-1 · 空校园场景</p>
+      <h1 class="scene-title__heading">校园寻宝：星图谜踪</h1>
+    </header>
 
     <div id="loading-overlay" class="overlay overlay--loading" role="status" aria-live="polite">
       <div class="loading-ring" aria-hidden="true"></div>

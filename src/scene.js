@@ -4,27 +4,135 @@
  * Loaded as a classic script after lib/three.min.js (r128, global THREE).
  * Exposes window.CampusScaffold.createScene({ canvas }) for src/main.js.
  *
- * The scaffold owns the renderer, the empty scene, the perspective camera,
- * the basic lighting (hemisphere + ambient + directional sun) and the
- * placeholder ground / reference grid / origin axes. It deliberately
- * contains no player, NPC, chest, puzzle or UI-gameplay logic.
+ * The scaffold owns the renderer, an empty-campus placeholder scene built
+ * from a sky gradient, a large lawn ground, a small circular plaza with a
+ * compass-star inlay, a few low-poly placeholder trees, the perspective
+ * camera and the basic lighting (hemisphere + ambient + directional sun).
+ * It deliberately contains no player, NPC, chest, puzzle or gameplay logic.
  */
 (function (global) {
   'use strict';
 
   var STYLE = Object.freeze({
-    background: 0x74a0b6,
-    fog: 0x86b0c1,
-    fogNear: 65,
-    fogFar: 230,
-    ground: 0x224535,
-    gridCenter: 0xf0e3b6,
-    gridLine: 0x9bc0aa,
-    skyLight: 0xd8efff,
-    groundBounce: 0x2e4037,
-    sunLight: 0xffe6b8,
-    ambientLight: 0xffffff
+    skyTop: '#1d5b88',
+    skyUpper: '#2f7fae',
+    skyMid: '#67acd0',
+    skyLower: '#acd7e6',
+    skyHorizon: '#d3eaf0',
+    fog: 0xa9d2de,
+    fogNear: 75,
+    fogFar: 430,
+    grassBase: '#4a8659',
+    plaza: 0x817866,
+    plazaInlay: 0x918872,
+    plazaRing: 0xc09a43,
+    path: 0x867c68,
+    trunk: 0x5a4534,
+    crownA: 0x3d7f4d,
+    crownB: 0x4c8b54,
+    crownC: 0x588f54,
+    sunLight: 0xfff0cf,
+    ambientLight: 0xbcd9ef,
+    hemisphereSky: 0xd7efff,
+    hemisphereGround: 0x395340
   });
+
+  function makeSkyTexture(THREE) {
+    var canvas = document.createElement('canvas');
+    canvas.width = 4;
+    canvas.height = 512;
+    var ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+
+    var gradient = ctx.createLinearGradient(0, 0, 0, 512);
+    gradient.addColorStop(0.0, STYLE.skyTop);
+    gradient.addColorStop(0.08, STYLE.skyUpper);
+    gradient.addColorStop(0.16, STYLE.skyMid);
+    gradient.addColorStop(0.215, STYLE.skyLower);
+    gradient.addColorStop(0.25, STYLE.skyHorizon);
+    gradient.addColorStop(1.0, STYLE.skyHorizon);
+    ctx.fillStyle = gradient;
+    ctx.fillRect(0, 0, 4, 512);
+
+    var texture = new THREE.CanvasTexture(canvas);
+    texture.name = 'SkyGradient';
+    texture.encoding = THREE.sRGBEncoding;
+    texture.minFilter = THREE.LinearFilter;
+    texture.magFilter = THREE.LinearFilter;
+    texture.generateMipmaps = false;
+    texture.wrapS = THREE.ClampToEdgeWrapping;
+    texture.wrapT = THREE.ClampToEdgeWrapping;
+    texture.needsUpdate = true;
+    return texture;
+  }
+
+  function makeGrassTexture(THREE, renderer) {
+    var size = 256;
+    var canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    var ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+
+    var seed = 0x51a7e5;
+    function random() {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed / 4294967296;
+    }
+
+    ctx.fillStyle = STYLE.grassBase;
+    ctx.fillRect(0, 0, size, size);
+
+    // Soft, low-contrast colour patches so the lawn reads as grass rather than a flat plate.
+    for (var i = 0; i < 26; i++) {
+      var px = random() * size;
+      var py = random() * size;
+      var radius = 16 + random() * 34;
+      var patch = ctx.createRadialGradient(px, py, 0, px, py, radius);
+      var lighter = random() > 0.48;
+      patch.addColorStop(0, lighter ? 'rgba(168, 214, 135, 0.16)' : 'rgba(12, 48, 30, 0.16)');
+      patch.addColorStop(1, lighter ? 'rgba(168, 214, 135, 0)' : 'rgba(48, 92, 60, 0)');
+      ctx.fillStyle = patch;
+      ctx.fillRect(px - radius, py - radius, radius * 2, radius * 2);
+    }
+
+    // Short grass-blade strokes; deterministic so every load shows the same lawn.
+    for (var j = 0; j < 1800; j++) {
+      var gx = random() * size;
+      var gy = random() * size;
+      var length = 2 + random() * 4.5;
+      ctx.strokeStyle = random() > 0.55 ? 'rgba(188, 228, 152, 0.20)' : 'rgba(16, 54, 32, 0.22)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(gx, gy);
+      ctx.lineTo(gx + (random() - 0.5) * 2.4, gy - length);
+      ctx.stroke();
+    }
+
+    var texture = new THREE.CanvasTexture(canvas);
+    texture.name = 'GrassTexture';
+    texture.wrapS = THREE.RepeatWrapping;
+    texture.wrapT = THREE.RepeatWrapping;
+    texture.repeat.set(22, 22);
+    texture.encoding = THREE.sRGBEncoding;
+    texture.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+    texture.needsUpdate = true;
+    return texture;
+  }
+
+  function makeStarGeometry(THREE, points, outerRadius, innerRadius) {
+    var shape = new THREE.Shape();
+    var total = points * 2;
+    for (var i = 0; i < total; i++) {
+      var radius = i % 2 === 0 ? outerRadius : innerRadius;
+      var angle = -Math.PI / 2 + (i / total) * Math.PI * 2;
+      var x = Math.cos(angle) * radius;
+      var y = Math.sin(angle) * radius;
+      if (i === 0) shape.moveTo(x, y); else shape.lineTo(x, y);
+    }
+    shape.closePath();
+    return new THREE.ShapeGeometry(shape);
+  }
 
   function createScene(options) {
     var THREE = global.THREE;
@@ -51,77 +159,202 @@
       throw webglError;
     }
 
-    renderer.setClearColor(STYLE.background, 1);
+    renderer.setClearColor(0x8ec8e3, 1);
     renderer.outputEncoding = THREE.sRGBEncoding;
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.autoClear = true;
 
     var scene = new THREE.Scene();
-    scene.name = 'CampusScaffoldScene';
-    scene.background = new THREE.Color(STYLE.background);
+    scene.name = 'EmptyCampusScene';
+
+    var skyTexture = makeSkyTexture(THREE);
+    scene.background = skyTexture || new THREE.Color(0x8ec8e3);
     scene.fog = new THREE.Fog(STYLE.fog, STYLE.fogNear, STYLE.fogFar);
 
-    var camera = new THREE.PerspectiveCamera(45, 1, 0.1, 700);
+    var camera = new THREE.PerspectiveCamera(50, 1, 0.25, 1600);
     camera.name = 'ScaffoldCamera';
-    camera.position.set(48, 36, 56);
-    camera.lookAt(0, 1.5, 0);
+    camera.position.set(46, 27, 56);
+    camera.lookAt(0, 8, 0);
 
-    // ---- Basic lighting: sky fill, ambient fill, warm directional key light ----
-    var hemisphere = new THREE.HemisphereLight(STYLE.skyLight, STYLE.groundBounce, 0.5);
+    // ---- Basic lighting: cool ambient fill, sky hemisphere fill and a warm directional sun ----
+    var hemisphere = new THREE.HemisphereLight(STYLE.hemisphereSky, STYLE.hemisphereGround, 0.38);
     hemisphere.name = 'SkyFillLight';
-    hemisphere.position.set(0, 60, 0);
+    hemisphere.position.set(0, 80, 0);
     scene.add(hemisphere);
 
-    var ambient = new THREE.AmbientLight(STYLE.ambientLight, 0.05);
+    var ambient = new THREE.AmbientLight(STYLE.ambientLight, 0.22);
     ambient.name = 'AmbientFillLight';
     scene.add(ambient);
 
-    var sun = new THREE.DirectionalLight(STYLE.sunLight, 0.95);
+    var sun = new THREE.DirectionalLight(STYLE.sunLight, 1.15);
     sun.name = 'DirectionalSunLight';
-    sun.position.set(38, 62, 26);
+    sun.position.set(-42, 56, 30);
     sun.target.position.set(0, 0, 0);
     sun.castShadow = true;
-    sun.shadow.mapSize.set(1024, 1024);
+    sun.shadow.mapSize.set(2048, 2048);
     sun.shadow.camera.near = 1;
-    sun.shadow.camera.far = 220;
-    sun.shadow.camera.left = -85;
-    sun.shadow.camera.right = 85;
-    sun.shadow.camera.top = 85;
-    sun.shadow.camera.bottom = -85;
-    sun.shadow.bias = -0.0004;
+    sun.shadow.camera.far = 240;
+    sun.shadow.camera.left = -78;
+    sun.shadow.camera.right = 78;
+    sun.shadow.camera.top = 78;
+    sun.shadow.camera.bottom = -78;
+    sun.shadow.bias = -0.00035;
+    if ('normalBias' in sun.shadow) sun.shadow.normalBias = 0.025;
     sun.shadow.camera.updateProjectionMatrix();
     scene.add(sun);
     scene.add(sun.target);
 
-    // ---- Placeholder ground + reference grid + origin axes (no real campus geometry yet) ----
-    var GROUND_SIZE = 200;
-    var GROUND_DIVISIONS = 100;
-
-    var groundGeometry = new THREE.PlaneGeometry(GROUND_SIZE, GROUND_SIZE, 1, 1);
+    // ---- Lawn ground (the empty campus site, no buildings yet) ----
+    var GROUND_SIZE = 1000;
+    var grassTexture = makeGrassTexture(THREE, renderer);
     var groundMaterial = new THREE.MeshStandardMaterial({
-      color: STYLE.ground,
-      roughness: 0.96,
+      color: grassTexture ? 0xffffff : 0x4a8659,
+      map: grassTexture || null,
+      roughness: 0.97,
       metalness: 0.0
     });
+    var groundGeometry = new THREE.PlaneGeometry(GROUND_SIZE, GROUND_SIZE, 1, 1);
     var ground = new THREE.Mesh(groundGeometry, groundMaterial);
     ground.name = 'PlaceholderGround';
     ground.rotation.x = -Math.PI / 2;
     ground.receiveShadow = true;
     scene.add(ground);
 
-    var grid = new THREE.GridHelper(GROUND_SIZE, GROUND_DIVISIONS, STYLE.gridCenter, STYLE.gridLine);
-    grid.name = 'ReferenceGrid';
-    grid.position.y = 0.02;
-    grid.material.transparent = true;
-    grid.material.opacity = 0.34;
-    grid.material.depthWrite = false;
-    scene.add(grid);
+    // ---- Generic placeholder campus hardscape: crossing walkways + circular plaza ----
+    var PATH_LENGTH = 180;
+    var PATH_WIDTH = 4.8;
+    var pathMaterial = new THREE.MeshStandardMaterial({
+      color: STYLE.path,
+      roughness: 0.94,
+      metalness: 0.0
+    });
+    var pathGeometryX = new THREE.PlaneGeometry(PATH_LENGTH, PATH_WIDTH, 1, 1);
+    var pathGeometryZ = new THREE.PlaneGeometry(PATH_WIDTH, PATH_LENGTH, 1, 1);
+    var pathX = new THREE.Mesh(pathGeometryX, pathMaterial);
+    pathX.name = 'PlaceholderWalkwayEastWest';
+    pathX.rotation.x = -Math.PI / 2;
+    pathX.position.y = 0.02;
+    pathX.receiveShadow = true;
+    scene.add(pathX);
+    var pathZ = new THREE.Mesh(pathGeometryZ, pathMaterial);
+    pathZ.name = 'PlaceholderWalkwayNorthSouth';
+    pathZ.rotation.x = -Math.PI / 2;
+    pathZ.position.y = 0.02;
+    pathZ.receiveShadow = true;
+    scene.add(pathZ);
 
-    var axes = new THREE.AxesHelper(6);
-    axes.name = 'OriginAxes';
-    axes.position.y = 0.05;
-    scene.add(axes);
+    var PLAZA_RADIUS = 15;
+    var plazaMaterial = new THREE.MeshStandardMaterial({
+      color: STYLE.plaza,
+      roughness: 0.9,
+      metalness: 0.0
+    });
+    var plazaGeometry = new THREE.CircleGeometry(PLAZA_RADIUS, 96);
+    var plaza = new THREE.Mesh(plazaGeometry, plazaMaterial);
+    plaza.name = 'CampusPlazaPlaceholder';
+    plaza.rotation.x = -Math.PI / 2;
+    plaza.position.y = 0.045;
+    plaza.receiveShadow = true;
+    scene.add(plaza);
+
+    var inlayGeometry = new THREE.CircleGeometry(9.4, 72);
+    var inlayMaterial = new THREE.MeshStandardMaterial({
+      color: STYLE.plazaInlay,
+      roughness: 0.9,
+      metalness: 0.0
+    });
+    var inlay = new THREE.Mesh(inlayGeometry, inlayMaterial);
+    inlay.name = 'CampusPlazaInlayPlaceholder';
+    inlay.rotation.x = -Math.PI / 2;
+    inlay.position.y = 0.052;
+    inlay.receiveShadow = true;
+    scene.add(inlay);
+
+    var ringGeometry = new THREE.RingGeometry(12.7, 13.05, 96);
+    var ringMaterial = new THREE.MeshStandardMaterial({
+      color: STYLE.plazaRing,
+      roughness: 0.62,
+      metalness: 0.18
+    });
+    var plazaRing = new THREE.Mesh(ringGeometry, ringMaterial);
+    plazaRing.name = 'CampusPlazaRingPlaceholder';
+    plazaRing.rotation.x = -Math.PI / 2;
+    plazaRing.position.y = 0.06;
+    plazaRing.receiveShadow = true;
+    scene.add(plazaRing);
+
+    // A compass-star motif ties the placeholder plaza to the "星图" title.
+    var starGeometry = makeStarGeometry(THREE, 8, 5.6, 2.1);
+    var starMaterial = new THREE.MeshStandardMaterial({
+      color: 0xc59a3d,
+      roughness: 0.55,
+      metalness: 0.22
+    });
+    var star = new THREE.Mesh(starGeometry, starMaterial);
+    star.name = 'CompassStarInlay';
+    star.rotation.x = -Math.PI / 2;
+    star.position.y = 0.064;
+    star.receiveShadow = true;
+    scene.add(star);
+
+    // ---- A few low-poly placeholder trees make the sun light and shadows readable ----
+    var trees = new THREE.Group();
+    trees.name = 'PlaceholderTrees';
+    var trunkGeometry = new THREE.CylinderGeometry(0.34, 0.58, 4.4, 7);
+    var trunkMaterial = new THREE.MeshStandardMaterial({
+      color: STYLE.trunk,
+      roughness: 0.95,
+      metalness: 0.0,
+      flatShading: true
+    });
+    var crownGeometry = new THREE.IcosahedronGeometry(3.0, 1);
+    var crownMaterials = [
+      new THREE.MeshStandardMaterial({ color: STYLE.crownA, roughness: 0.94, flatShading: true }),
+      new THREE.MeshStandardMaterial({ color: STYLE.crownB, roughness: 0.94, flatShading: true }),
+      new THREE.MeshStandardMaterial({ color: STYLE.crownC, roughness: 0.94, flatShading: true })
+    ];
+
+    function addPlaceholderTree(index, x, z, scale, crownIndex, rotationY) {
+      var tree = new THREE.Group();
+      tree.name = 'PlaceholderTree' + index;
+      tree.position.set(x, 0, z);
+      tree.scale.setScalar(scale);
+      tree.rotation.y = rotationY;
+
+      var trunk = new THREE.Mesh(trunkGeometry, trunkMaterial);
+      trunk.name = 'TreeTrunk' + index;
+      trunk.position.y = 2.2;
+      trunk.castShadow = true;
+      trunk.receiveShadow = true;
+      tree.add(trunk);
+
+      var crown = new THREE.Mesh(crownGeometry, crownMaterials[crownIndex % crownMaterials.length]);
+      crown.name = 'TreeCrown' + index;
+      crown.position.y = 5.9;
+      crown.scale.set(1.12, 0.95, 1.08);
+      crown.castShadow = true;
+      crown.receiveShadow = true;
+      tree.add(crown);
+
+      var sideCrown = new THREE.Mesh(crownGeometry, crownMaterials[(crownIndex + 1) % crownMaterials.length]);
+      sideCrown.name = 'TreeSideCrown' + index;
+      sideCrown.position.set(1.55, 4.8, 0.35);
+      sideCrown.scale.set(0.66, 0.7, 0.7);
+      sideCrown.castShadow = true;
+      sideCrown.receiveShadow = true;
+      tree.add(sideCrown);
+
+      trees.add(tree);
+    }
+
+    addPlaceholderTree(1, -22, -12, 1.12, 0, 0.3);
+    addPlaceholderTree(2, -30, 12, 1.24, 2, 1.1);
+    addPlaceholderTree(3, -6, 30, 1.05, 1, 2.0);
+    addPlaceholderTree(4, 20, -24, 1.08, 2, 0.6);
+    addPlaceholderTree(5, 31, 14, 1.18, 0, 2.8);
+    addPlaceholderTree(6, 12, -30, 0.98, 1, 1.7);
+    scene.add(trees);
 
     var disposed = false;
 
@@ -145,7 +378,7 @@
      * later milestones may animate this layer here without adding another loop.
      */
     function update(deltaSeconds, elapsedSeconds) { // eslint-disable-line no-unused-vars
-      // No animated scene elements in the empty scaffold.
+      // Empty-campus scaffold: static scenery, no gameplay animation yet.
     }
 
     function render() {
@@ -153,25 +386,29 @@
       renderer.render(scene, camera);
     }
 
-    /** Release every geometry/material owned by the scaffold and the WebGL context. */
+    /** Release every geometry/material/texture owned by the scaffold and the WebGL context. */
     function dispose() {
       if (disposed) return;
       disposed = true;
 
+      var textures = new Set();
       scene.traverse(function (object) {
         if (object.geometry && typeof object.geometry.dispose === 'function') {
           object.geometry.dispose();
         }
         if (object.material) {
-          if (Array.isArray(object.material)) {
-            object.material.forEach(function (material) {
-              if (material && typeof material.dispose === 'function') material.dispose();
-            });
-          } else if (typeof object.material.dispose === 'function') {
-            object.material.dispose();
-          }
+          var materials = Array.isArray(object.material) ? object.material : [object.material];
+          materials.forEach(function (material) {
+            if (!material) return;
+            if (material.map) textures.add(material.map);
+            if (material.emissiveMap) textures.add(material.emissiveMap);
+            if (typeof material.dispose === 'function') material.dispose();
+          });
         }
       });
+      if (scene.background && scene.background.isTexture) textures.add(scene.background);
+      textures.forEach(function (texture) { if (texture && typeof texture.dispose === 'function') texture.dispose(); });
+
       while (scene.children.length > 0) {
         scene.remove(scene.children[0]);
       }
@@ -186,8 +423,9 @@
       scene: scene,
       camera: camera,
       lights: Object.freeze({ hemisphere: hemisphere, ambient: ambient, sun: sun }),
-      helpers: Object.freeze({ ground: ground, grid: grid, axes: axes }),
+      helpers: Object.freeze({ ground: ground, plaza: plaza, star: star, plazaRing: plazaRing, trees: trees, walkways: [pathX, pathZ] }),
       style: STYLE,
+      skyTexture: skyTexture,
       groundSize: GROUND_SIZE,
       resize: resize,
       update: update,
