@@ -1,11 +1,14 @@
 /*
- * src/main.js — M0-1 entry point.
+ * src/main.js — entry point (M0-1 bootstrap; since M0-3 it also registers the
+ * temporary player + placeholder camera module from src/player.js).
  *
  * Responsibilities of this file:
  *   1. Bootstrap checks (THREE r128 loaded, scene factory available) + fatal UI.
  *   2. Create the app context from window.CampusScaffold.createScene.
  *   3. Own the single requestAnimationFrame loop, delta timing and resize / DPR handling.
  *   4. Expose a stable mounting point for later milestones and a clean dispose path.
+ *   5. M0-3: load src/player.js (index.html stays untouched) and register its
+ *      temporary player + placeholder camera module before app.start().
  *
  * Public API (on window.CampusGame once boot succeeds):
  *
@@ -14,6 +17,8 @@
  *   app.renderer / app.scene / app.camera / app.canvas
  *   app.viewport                         // { width, height, pixelRatio } live object
  *   app.context                          // same core objects passed to module hooks
+ *   app.context.player / app.context.playerCamera // M0-3 temporary player + rig
+ *   app.context.playerInput              // M0-3 keyboard state
  *
  *   const unregister = app.registerModule('world', {
  *     init(context)                      { ... },   // optional
@@ -28,13 +33,20 @@
  *   app.dispose() (alias app.destroy())  // stop loop, dispose modules + scene, release renderer
  *
  * Modules registered while the app is running are initialised immediately.
- * No gameplay logic belongs in this milestone.
+ * Gameplay logic lives in the registered modules, not in this bootstrap file.
  */
 (function (global) {
   'use strict';
 
   var MAX_PIXEL_RATIO = 2;
   var MAX_FRAME_DELTA_SECONDS = 0.1;
+
+  // M0-3 only touches src/player.js + src/main.js, so index.html gets no extra
+  // <script> tag: locate the sibling player.js from this script's own URL and
+  // load it as a same-origin classic script before booting (no fetch/import).
+  var MAIN_SCRIPT_URL = (document.currentScript && document.currentScript.src) ||
+    new URL('src/main.js', document.baseURI).href;
+  var PLAYER_SCRIPT_URL = new URL('player.js', MAIN_SCRIPT_URL).href;
 
   var dom = {
     canvas: document.getElementById('game-canvas'),
@@ -97,7 +109,10 @@
       camera: scaffold.camera,
       canvas: canvas,
       viewport: viewport,
-      scaffold: scaffold
+      scaffold: scaffold,
+      player: null,        // M0-3 temporary player (filled in by src/player.js)
+      playerCamera: null,  // M0-3 placeholder third-person rig
+      playerInput: null    // M0-3 keyboard state
     };
 
     var modules = [];
@@ -340,16 +355,23 @@
       if (!global.CampusScaffold || typeof global.CampusScaffold.createScene !== 'function') {
         throw new Error('场景模块 src/scene.js 未加载。');
       }
+      if (!global.CampusPlayer || typeof global.CampusPlayer.createModule !== 'function') {
+        throw new Error('玩家模块 src/player.js 未加载。');
+      }
 
       var scaffold = global.CampusScaffold.createScene({ canvas: dom.canvas });
       app = createApp(scaffold);
       global.CampusGame = app;
 
+      // M0-3: temporary controllable player + placeholder third-person camera.
+      // Both live in src/player.js and plug into the existing module hooks.
+      app.registerModule('player', global.CampusPlayer.createModule());
+
       app.start();
       if (dom.fatal) dom.fatal.hidden = true;
       if (dom.loading) dom.loading.hidden = true;
       setAppState('ready');
-      console.info('[CampusGame] M0-1 空场景已启动：Three.js r' + global.THREE.REVISION + '。');
+      console.info('[CampusGame] M0-3 临时玩家与相机占位已启动：Three.js r' + global.THREE.REVISION + '。');
     } catch (error) {
       if (app) {
         try { app.dispose(); } catch (disposeError) { /* ignore during failed boot */ }
@@ -360,9 +382,31 @@
     }
   }
 
+  var loadStarted = false;
+
+  /** Attach the M0-3 module script to the page, then boot once it has run. */
+  function loadPlayerModule(callback) {
+    if (global.CampusPlayer && typeof global.CampusPlayer.createModule === 'function') {
+      callback();
+      return;
+    }
+    var script = document.createElement('script');
+    script.src = PLAYER_SCRIPT_URL;
+    script.onload = function () { callback(); };
+    // Boot still runs on failure: its own CampusPlayer check reports the fatal UI.
+    script.onerror = function () { callback(); };
+    (document.head || document.documentElement).appendChild(script);
+  }
+
+  function bootWhenReady() {
+    if (loadStarted) return;
+    loadStarted = true;
+    loadPlayerModule(boot);
+  }
+
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', boot, { once: true });
+    document.addEventListener('DOMContentLoaded', bootWhenReady, { once: true });
   } else {
-    boot();
+    bootWhenReady();
   }
 })(window);
