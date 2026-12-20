@@ -1,23 +1,20 @@
 /*
- * src/player.js — M0-3 临时可操控玩家 + 第三人称相机占位。
+ * src/player.js — player actor + placeholder camera rig (M1-1).
  *
  * Classic script (no import/export/fetch). src/main.js attaches it with a
- * same-origin script element (index.html stays untouched) and waits for it
- * before booting. Exposes window.CampusPlayer.createModule().
+ * same-origin script element and waits for it before booting. Exposes
+ * window.CampusPlayer.createModule().
  *
- * This milestone is intentionally a PLACEHOLDER:
- *   - an orange capsule-ish token with a cyan heading marker (not the final avatar)
- *   - W/A/S/D + arrow keys move relative to the horizontal camera facing
+ * The character model and its code-driven idle/walk animation live in
+ * src/character.js (window.CampusCharacter); this file owns:
+ *   - W/A/S/D + arrow keys relative to the horizontal camera facing
  *   - delta-time movement, normalized diagonals, cleared keys on blur / tab hide
- *   - a direct elevated-back follow camera; drag to orbit, wheel to zoom (clamped)
- * There is deliberately NO building/water collision, walk animation, camera damping
- * or camera obstacle avoidance here — those belong to M1 and replace the seams below.
- * The only guard is a temporary rectangle clamp to data.bounds so the token cannot
- * walk off the campus board ("不飞出地图"); M1-2 replaces it with real boundaries.
+ *   - the temporary rectangle clamp and pass-through resolveMove seam (M1-2)
+ *   - the direct elevated-back placeholder camera; drag to orbit, wheel to zoom (M1-3)
+ *   - frame-rate-independent smooth turning toward the movement direction (M1-1)
+ * There is deliberately NO building/water collision or camera damping / obstacle
+ * avoidance here — those belong to M1-2 / M1-3 and replace the seams below.
  *
- * TODO(M1-1) buildPlaceholderModel(): replace with the low-poly protagonist and
- *            idle/walk animation. Keep the root contract (feet at y=0, local +Z is
- *            forward) and leave input mapping + PLAYER_CONFIG.moveSpeed intact.
  * TODO(M1-2) resolveMove(): replace the pass-through with collision + boundary
  *            sliding built from window.CampusData. The signature
  *            resolveMove(currentX, currentZ, deltaX, deltaZ) -> { x, z } stays.
@@ -25,7 +22,7 @@
  *            Keep rig.yaw / rig.pitch / rig.distance and update(delta, focus).
  *
  * Stable handles for later modules (attached on context by init()):
- *   context.player       player    { root, position, heading, moving, config, getState() }
+ *   context.player       player    { root, position, heading, moving, config, character, getState() }
  *   context.playerCamera cameraRig { yaw, pitch, distance, update(delta, focus) }
  *   context.playerInput  input     { isDown(code), getAxes(), clear() }
  * M0-2 gray-box data and src/scene.js are not modified or rebuilt here.
@@ -65,6 +62,8 @@
   var LABEL_DISPLAY = Object.freeze({
     maxPixelHeight: 30      // nameplate height cap for the close third-person view
   });
+
+  var TURN_RESPONSE = 14;   // 1/s, frame-rate-independent heading smoothing (M1-1)
 
   // event.code → [x (right), z (forward)] in camera space. Layout independent.
   var KEY_VECTORS = Object.freeze({
@@ -336,87 +335,28 @@
     return { update: update, restore: restore };
   }
 
-  /* --------------------------------------------------- placeholder avatar/body */
-
-  // TODO(M1-1): delete this temporary silhouette and attach the final low-poly
-  // avatar (with idle/walk states) to the same `visual` slot. The orange token and
-  // the cyan nose/visor are only here to make position + facing easy to verify.
-  function buildPlaceholderModel(THREE) {
-    var visual = new THREE.Group();
-    visual.name = 'TempPlayerVisual';
-    visual.userData = { placeholder: true, milestone: 'M0-3' };
-
-    var bodyMaterial = new THREE.MeshStandardMaterial({
-      color: 0xff5a2e,
-      emissive: 0x7a2300,
-      emissiveIntensity: 0.55,
-      roughness: 0.55,
-      metalness: 0.02
-    });
-    var markerMaterial = new THREE.MeshStandardMaterial({
-      color: 0x20d8ff,
-      emissive: 0x0a657a,
-      emissiveIntensity: 0.9,
-      roughness: 0.35,
-      metalness: 0.02
-    });
-    var ringMaterial = new THREE.MeshBasicMaterial({
-      color: 0x35e6ff,
-      transparent: true,
-      opacity: 0.7,
-      depthWrite: false,
-      side: THREE.DoubleSide
-    });
-
-    var body = new THREE.Mesh(new THREE.CylinderGeometry(0.6, 0.82, 1.55, 8, 1), bodyMaterial);
-    body.name = 'temp-player-body';
-    body.position.y = 0.775;
-    body.castShadow = true;
-    body.receiveShadow = true;
-    visual.add(body);
-
-    var head = new THREE.Mesh(new THREE.SphereGeometry(0.52, 12, 8), bodyMaterial);
-    head.name = 'temp-player-head';
-    head.position.y = 2.02;
-    head.castShadow = true;
-    visual.add(head);
-
-    var visor = new THREE.Mesh(new THREE.BoxGeometry(0.68, 0.22, 0.28), markerMaterial);
-    visor.name = 'temp-player-visor';
-    visor.position.set(0, 2.08, 0.42);
-    visor.castShadow = true;
-    visual.add(visor);
-
-    var headingMarker = new THREE.Mesh(new THREE.ConeGeometry(0.3, 0.78, 4, 1), markerMaterial);
-    headingMarker.name = 'temp-player-heading';
-    headingMarker.rotation.x = Math.PI / 2;
-    headingMarker.position.set(0, 1.28, 0.88);
-    headingMarker.castShadow = true;
-    visual.add(headingMarker);
-
-    var ring = new THREE.Mesh(new THREE.RingGeometry(1.0, 1.2, 24), ringMaterial);
-    ring.name = 'temp-player-ring';
-    ring.rotation.x = -Math.PI / 2;
-    ring.position.y = 0.1; // above road/plaza surfaces (0.03–0.06), below the feet
-    visual.add(ring);
-
-    return visual;
-  }
-
-  /* --------------------------------------------------------- temporary player */
+  /* ------------------------------------------------------------ player actor */
 
   function createPlayerActor(THREE, scene, bounds) {
+    var characterFactory = global.CampusCharacter;
+    if (!characterFactory || typeof characterFactory.create !== 'function') {
+      throw new Error('角色模块 src/character.js 未加载。');
+    }
+
     var root = new THREE.Group();
-    root.name = 'TempPlayer';
+    root.name = 'Player';
     root.position.set(PLAYER_CONFIG.spawnX, 0, PLAYER_CONFIG.spawnZ);
     root.rotation.y = PLAYER_CONFIG.spawnHeading;
-    root.userData = { kind: 'playerPlaceholder', milestone: 'M0-3', temporary: true };
+    root.userData = { kind: 'player', milestone: 'M1-1', temporary: false };
 
-    var visual = buildPlaceholderModel(THREE);
+    var character = characterFactory.create(THREE);
+    var visual = character.group;
     root.add(visual);
     scene.add(root);
 
     var moving = false;
+    var actualSpeed = 0;
+    var targetHeading = PLAYER_CONFIG.spawnHeading;
 
     var mapBounds = null;
     if (bounds && isFinite(bounds.minX) && isFinite(bounds.maxX) && isFinite(bounds.minZ) && isFinite(bounds.maxZ)) {
@@ -430,9 +370,9 @@
     }
 
     // TODO(M1-2): temporary safety leash, not the final boundary/collision system.
-    // Clamping to the M0-2 data.bounds rectangle keeps the token (and therefore
+    // Clamping to the M0-2 data.bounds rectangle keeps the player (and therefore
     // the camera) on the campus board. Buildings, water and the irregular campus
-    // outline are intentionally NOT collision-checked in M0-3.
+    // outline are intentionally NOT collision-checked yet.
     function clampToMapExtents(x, z) {
       if (!mapBounds) return { x: x, z: z };
       return {
@@ -441,18 +381,31 @@
       };
     }
 
+    // Shortest-path, framerate-independent turn toward the current move heading.
+    function updateHeading(dt) {
+      if (dt <= 0) return;
+      var difference = wrapAngle(targetHeading - root.rotation.y);
+      if (Math.abs(difference) < 0.0005) {
+        root.rotation.y = targetHeading;
+        return;
+      }
+      root.rotation.y = wrapAngle(root.rotation.y + difference * (1 - Math.exp(-TURN_RESPONSE * dt)));
+    }
+
     /**
      * Move for one frame. `axes` is the raw key vector (x=right, z=forward) in
      * camera space; normalising the combined direction makes diagonals the same
      * speed as a single key. Returns true when the player actually moved.
      */
     function step(deltaSeconds, axes, cameraYaw) {
+      var dt = deltaSeconds > 0 ? deltaSeconds : 0;
       var length = Math.hypot(axes.x, axes.z);
       if (length === 0) {
         moving = false;
+        actualSpeed = 0;
+        updateHeading(dt);
         return false;
       }
-      var dt = deltaSeconds > 0 ? deltaSeconds : 0;
       var sinYaw = Math.sin(cameraYaw);
       var cosYaw = Math.cos(cameraYaw);
       // Horizontal camera basis: forward = screen up, right = screen right.
@@ -465,16 +418,28 @@
       next = clampToMapExtents(next.x, next.z);
       root.position.x = next.x;
       root.position.z = next.z;
-      // Temporary facing: snap the token's local +Z toward the move direction.
-      // TODO(M1-1): smooth turning + walk animation replace this snap.
-      root.rotation.y = Math.atan2(worldX, worldZ);
-      moving = root.position.x !== beforeX || root.position.z !== beforeZ;
+      targetHeading = Math.atan2(worldX, worldZ);
+      updateHeading(dt);
+      var movedDistance = Math.hypot(root.position.x - beforeX, root.position.z - beforeZ);
+      moving = movedDistance > 1e-9;
+      actualSpeed = moving && dt > 0 ? movedDistance / dt : 0;
       return moving;
+    }
+
+    // Drive idle/walk animation from the distance actually moved this frame.
+    function updateVisual(deltaSeconds, elapsedSeconds) {
+      character.update(deltaSeconds, elapsedSeconds, {
+        speed: actualSpeed,
+        moving: moving && actualSpeed > 0.01,
+        referenceSpeed: PLAYER_CONFIG.moveSpeed
+      });
     }
 
     function setPosition(x, z) {
       root.position.x = x;
       root.position.z = z;
+      moving = false;
+      actualSpeed = 0;
     }
 
     function getState() {
@@ -483,26 +448,23 @@
         y: root.position.y,
         z: root.position.z,
         heading: root.rotation.y,
+        targetHeading: targetHeading,
         moving: moving,
-        speed: PLAYER_CONFIG.moveSpeed
+        speed: PLAYER_CONFIG.moveSpeed,
+        actualSpeed: actualSpeed,
+        character: character.getState()
       };
     }
 
     function dispose() {
       scene.remove(root);
-      var geometries = new Set();
-      var materials = new Set();
-      visual.traverse(function (object) {
-        if (object.geometry) geometries.add(object.geometry);
-        if (object.material) materials.add(object.material);
-      });
-      geometries.forEach(function (geometry) { geometry.dispose(); });
-      materials.forEach(function (material) { material.dispose(); });
+      character.dispose();
     }
 
     return {
       root: root,
       visual: visual,
+      character: character,
       config: PLAYER_CONFIG,
       mapBounds: mapBounds,
       get position() { return root.position; },
@@ -511,14 +473,15 @@
       getState: getState,
       setPosition: setPosition,
       step: step,
+      updateVisual: updateVisual,
       dispose: dispose
     };
   }
 
   /* ------------------------------------------------------------- main module */
 
-  // index.html is off-limits for M0-3, so the tiny control legend is created
-  // (and removed on dispose) here, together with its scoped style element.
+  // The tiny control legend is created (and removed on dispose) here, together
+  // with its scoped style element, so index.html only stays the page shell.
   var HINT_STYLE = [
     '.campus-player-hint {',
     '  position: absolute;',
@@ -595,7 +558,7 @@
     hint.setAttribute('role', 'note');
     hint.setAttribute('aria-label', '操作提示：W A S D 或方向键移动，鼠标拖动环绕，滚轮缩放');
     hint.innerHTML =
-      '<span class="campus-player-hint__stage">M0-3 占位操控</span>' +
+      '<span class="campus-player-hint__stage">M1-1 低模主角</span>' +
       '<span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> / <kbd>方向键</kbd> 移动</span>' +
       '<span class="campus-player-hint__sep" aria-hidden="true">·</span>' +
       '<span>鼠标拖动 环绕</span>' +
@@ -661,14 +624,15 @@
         hooks.eyebrow = eyebrow;
         hooks.previousEyebrow = eyebrow ? eyebrow.textContent : null;
         hooks.previousTitle = document.title;
-        document.title = '校园寻宝：星图谜踪 · M0-3 临时玩家与相机占位';
-        if (eyebrow) eyebrow.textContent = '✦ M0-3 · 临时玩家与相机占位';
+        document.title = '校园寻宝：星图谜踪 · M1-1 低模主角与走路动画';
+        if (eyebrow) eyebrow.textContent = '✦ M1-1 · 低模主角与走路动画';
       },
 
       update: function (deltaSeconds, elapsedSeconds, ctx) {
         if (!hooks.player) return;
         var axes = hooks.input.getAxes();
         hooks.player.step(deltaSeconds, axes, hooks.cameraRig.yaw);
+        hooks.player.updateVisual(deltaSeconds, elapsedSeconds);
         hooks.cameraRig.update(deltaSeconds, hooks.player.root.position);
         hooks.labelAdapter.update();
       },
