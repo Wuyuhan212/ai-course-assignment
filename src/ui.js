@@ -2036,8 +2036,8 @@
     function resetPlayerToSpawn() {
       var config = player && player.config ? player.config :
         (global.CampusPlayer && global.CampusPlayer.PLAYER_CONFIG ? global.CampusPlayer.PLAYER_CONFIG : null);
-      var spawnX = config && isFinite(Number(config.spawnX)) ? Number(config.spawnX) : 59;
-      var spawnZ = config && isFinite(Number(config.spawnZ)) ? Number(config.spawnZ) : 38.5;
+      var spawnX = config && isFinite(Number(config.spawnX)) ? Number(config.spawnX) : -22;
+      var spawnZ = config && isFinite(Number(config.spawnZ)) ? Number(config.spawnZ) : 0;
       if (typeof player.setPosition === 'function') {
         player.setPosition(spawnX, spawnZ);
       } else if (player.position) {
