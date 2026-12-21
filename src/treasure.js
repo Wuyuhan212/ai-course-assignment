@@ -11,6 +11,9 @@
  *   玩家进入 revealRadius：箱体轮廓 / 呼吸辉光 / 地面光环 / 环绕星屑渐显。
  *   对应 NPC 被交谈到第 2 次（npcInteraction.getHintLevel(npcId) >= 2）：
  *   宝箱上方才出现标记与光柱（TreasureMarker），此前不显示。
+ *   例外：图书馆旁宝箱 chest-1 的标记/光柱改为“靠近才显示”——解锁状态在
+ *   第二次 NPC 对话后立即生效，但光柱只在玩家进入 revealRadius 内才出现；
+ *   离开后光柱消失，靠近回来会重新出现。
  *   答对谜题后（openChest / markOpened）：箱盖向后打开、发光停止、整体变暗；
  *   已开启的宝箱不再提供调查提示，也不会再次发放碎片。
  *
@@ -42,7 +45,12 @@
     lidOpenSeconds: 0.55,
     lidOpenAngle: 1.95,
     revealResponse: 10,
-    markResponse: 8
+    markResponse: 8,
+    // Sparse exception requested for the library chest: it still unlocks after the
+    // matching NPC's second talk, but its marker/pillar is shown only while the
+    // player is close enough for the chest to be revealed (<= revealRadius).
+    // Other chests keep the global "unlocked => marker" behaviour.
+    markerProximityChestIds: Object.freeze(['chest-1'])
   });
 
   var PALETTE = Object.freeze({
@@ -67,6 +75,10 @@
 
   function round3(value) {
     return Math.round(value * 1000) / 1000;
+  }
+
+  function markerRequiresProximity(entry) {
+    return TREASURE_CONFIG.markerProximityChestIds.indexOf(entry.id) !== -1;
   }
 
   function createTreasureMaterial(THREE, color, emissive, glow, roughness, metalness, dimFactor) {
@@ -531,6 +543,7 @@
         marked: entry.unlocked,
         hintLevel: entry.hintLevel,
         requiredHintLevel: TREASURE_CONFIG.unlockHintLevel,
+        markerRequiresProximity: markerRequiresProximity(entry),
         revealed: entry.distance <= TREASURE_CONFIG.revealRadius,
         inInteractRange: !entry.opened && entry.distance <= TREASURE_CONFIG.interactionRadius,
         promptAvailable: !entry.opened && entry.distance <= TREASURE_CONFIG.interactionRadius,
@@ -573,7 +586,11 @@
       } else {
         var span = TREASURE_CONFIG.revealRadius - TREASURE_CONFIG.revealFullRadius;
         entry.revealTarget = clamp01((TREASURE_CONFIG.revealRadius - entry.distance) / span);
-        entry.markTarget = entry.unlocked ? 1 : 0;
+        var markerAllowed = entry.unlocked;
+        if (markerAllowed && markerRequiresProximity(entry) && entry.distance > TREASURE_CONFIG.revealRadius) {
+          markerAllowed = false;
+        }
+        entry.markTarget = markerAllowed ? 1 : 0;
       }
       entry.root.userData.unlocked = entry.unlocked;
       entry.root.userData.opened = entry.opened;
