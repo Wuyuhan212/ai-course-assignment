@@ -17,6 +17,14 @@
  *                    update(deltaSeconds, elapsedSeconds), dispose() }
  * Each state includes id/name/role, x/z, heading, targetIndex, completedLoops,
  * waiting/pauseRemaining, moving/actualSpeed, phase and arm swing angles.
+ *
+ * M2-2 (still src/npc.js only): a step is accepted only if the body circle
+ * stays clear of buildings/waters/boundary AND keeps a minimum gap to every
+ * other NPC. "blocked" is therefore true only for a refused step. A refused
+ * step while the NPC is trying to walk adds to state.stuckTime; once that
+ * exceeds NPC_CONFIG.stuckRecoverySeconds (2 s) the NPC jumps to the next safe
+ * waypoint on its existing loop and keeps patrolling. Player avoidance is
+ * intentionally NOT implemented in this simplified version.
  */
 (function (global) {
   'use strict';
@@ -37,8 +45,14 @@
     bob: 0.012,
     moveBlendRate: 10,
     turnSlowMax: 0.55,
-    referenceHeight: 1.71
+    referenceHeight: 1.71,
+    stuckRecoverySeconds: 2,
+    separationPadding: 0.06
   });
+
+  // Centre-to-centre gap every NPC keeps to every other NPC: both body circles
+  // (2 * bodyRadius) plus a small safety margin, so low-poly bodies never overlap.
+  var NPC_MIN_SEPARATION = NPC_CONFIG.bodyRadius * 2 + NPC_CONFIG.separationPadding;
 
   var LOOK_FALLBACK = Object.freeze({
     style: 'student',
@@ -376,6 +390,10 @@
       actualSpeed: 0,
       moving: false,
       blocked: false,
+      blockedBy: null,
+      stuckTime: 0,
+      recoveryCount: 0,
+      lastRecovery: null,
       groundBox: new THREE.Box3()
     };
     return entry;
@@ -404,6 +422,16 @@
       phase: entry.phase,
       moveBlend: entry.moveBlend,
       blocked: entry.blocked,
+      blockedBy: entry.blockedBy,
+      stuckTime: entry.stuckTime,
+      recoveryCount: entry.recoveryCount,
+      lastRecovery: entry.lastRecovery ? {
+        fromIndex: entry.lastRecovery.fromIndex,
+        requestedIndex: entry.lastRecovery.requestedIndex,
+        toIndex: entry.lastRecovery.toIndex,
+        skippedWaypoints: entry.lastRecovery.skippedWaypoints,
+        time: entry.lastRecovery.time
+      } : null,
       armSwingLeft: entry.parts.armL.shoulder.rotation.x,
       armSwingRight: entry.parts.armR.shoulder.rotation.x
     };
@@ -419,13 +447,71 @@
     return difference;
   }
 
-  function arrive(entry) {
+  function arrive(entry, countLoop) {
     var reached = entry.targetIndex;
     entry.currentIndex = reached;
-    if (reached === 0 && entry.hasDeparted) entry.completedLoops++;
+    if (countLoop !== false && reached === 0 && entry.hasDeparted) entry.completedLoops++;
     entry.hasDeparted = true;
     entry.targetIndex = (reached + 1) % entry.waypoints.length;
     entry.pauseRemaining = entry.waypoints[reached].pause;
+  }
+
+  /* ------------------------------------------------- M2-2 spacing + recovery */
+
+  function peerTooClose(entry, x, z, peers) {
+    if (!peers) return false;
+    var limitSquared = NPC_MIN_SEPARATION * NPC_MIN_SEPARATION;
+    for (var i = 0; i < peers.length; i++) {
+      var other = peers[i];
+      if (!other || other === entry || !other.root) continue;
+      var ox = other.root.position.x - x;
+      var oz = other.root.position.z - z;
+      if (ox * ox + oz * oz < limitSquared) return true;
+    }
+    return false;
+  }
+
+  /** Why a candidate position is refused: 'obstacle', 'npc' or null when the step is legal. */
+  function findMoveBlocker(entry, x, z, peers) {
+    if (!entry.collision.isFree(x, z, entry.bodyRadius)) return 'obstacle';
+    if (peerTooClose(entry, x, z, peers)) return 'npc';
+    return null;
+  }
+
+  /**
+   * Called only after a continuously refused step passed stuckRecoverySeconds.
+   * The first candidate is the waypoint the NPC was already heading to
+   * (targetIndex = the next waypoint of its route). If that landing spot is
+   * occupied by another NPC, the next safe waypoint further along the same
+   * loop is used, so the jump itself can never create an overlap.
+   */
+  function recoverToNextWaypoint(entry, elapsedSeconds, peers) {
+    var count = entry.waypoints.length;
+    var fromIndex = entry.currentIndex;
+    var requestedIndex = entry.targetIndex;
+    for (var offset = 0; offset < count; offset++) {
+      var index = (requestedIndex + offset) % count;
+      var waypoint = entry.waypoints[index];
+      if (!entry.collision.isFree(waypoint.x, waypoint.z, entry.bodyRadius)) continue;
+      if (peerTooClose(entry, waypoint.x, waypoint.z, peers)) continue;
+      entry.root.position.x = waypoint.x;
+      entry.root.position.z = waypoint.z;
+      entry.targetIndex = index;
+      arrive(entry, false);
+      entry.stuckTime = 0;
+      entry.blocked = false;
+      entry.blockedBy = null;
+      entry.recoveryCount++;
+      entry.lastRecovery = {
+        fromIndex: fromIndex,
+        requestedIndex: requestedIndex,
+        toIndex: index,
+        skippedWaypoints: offset,
+        time: finiteNumber(elapsedSeconds, 0)
+      };
+      return true;
+    }
+    return false;
   }
 
   function updatePose(entry, dt, movedDistance) {
@@ -460,16 +546,20 @@
     entry.visual.position.y = Math.abs(lift) < 0.0005 ? 0 : lift;
   }
 
-  function updateEntry(entry, deltaSeconds, elapsedSeconds) {
+  function updateEntry(entry, deltaSeconds, elapsedSeconds, peers) {
     var dt = finiteNumber(deltaSeconds, 0);
     if (dt < 0) dt = 0;
     if (dt > NPC_CONFIG.maxDelta) dt = NPC_CONFIG.maxDelta;
     var beforeX = entry.root.position.x;
     var beforeZ = entry.root.position.z;
+    var recoveredThisFrame = false;
 
     if (entry.pauseRemaining > 0) {
       entry.pauseRemaining = Math.max(0, entry.pauseRemaining - dt);
       faceTarget(entry, dt);
+      entry.stuckTime = 0;
+      entry.blocked = false;
+      entry.blockedBy = null;
     } else if (dt > 0) {
       var target = entry.waypoints[entry.targetIndex];
       var dx = target.x - entry.root.position.x;
@@ -477,30 +567,42 @@
       var distance = Math.hypot(dx, dz);
       if (distance <= NPC_CONFIG.arrivalEpsilon) {
         arrive(entry);
+        entry.stuckTime = 0;
+        entry.blocked = false;
+        entry.blockedBy = null;
       } else {
         var turnDifference = faceTarget(entry, dt);
         var slow = 1 - NPC_CONFIG.turnSlowMax * Math.min(1, Math.abs(turnDifference) / (Math.PI / 2));
         var step = Math.min(distance, entry.speed * dt * slow);
-        if (step > 0 && distance - step > NPC_CONFIG.arrivalEpsilon) {
-          var nextX = entry.root.position.x + (dx / distance) * step;
-          var nextZ = entry.root.position.z + (dz / distance) * step;
-          if (entry.collision.isFree(nextX, nextZ, entry.bodyRadius)) {
+        if (step > 0) {
+          var reachesTarget = distance - step <= NPC_CONFIG.arrivalEpsilon;
+          var nextX = reachesTarget ? target.x : entry.root.position.x + (dx / distance) * step;
+          var nextZ = reachesTarget ? target.z : entry.root.position.z + (dz / distance) * step;
+          var blocker = findMoveBlocker(entry, nextX, nextZ, peers);
+          if (!blocker) {
             entry.root.position.x = nextX;
             entry.root.position.z = nextZ;
             entry.blocked = false;
+            entry.blockedBy = null;
+            entry.stuckTime = 0;
+            if (reachesTarget) arrive(entry);
           } else {
-            // M2-1 safety only: never step into a wall. Recovery/jumping belongs to M2-2.
+            // M2-2 simplified: refuse the step (never tunnel into an obstacle or
+            // another NPC). Only continuous refusal for more than 2 s triggers
+            // the waypoint jump; a paused or normally walking NPC never jumps.
             entry.blocked = true;
+            entry.blockedBy = blocker;
+            entry.stuckTime += dt;
+            if (entry.stuckTime > NPC_CONFIG.stuckRecoverySeconds) {
+              recoveredThisFrame = recoverToNextWaypoint(entry, elapsedSeconds, peers);
+            }
           }
-        } else {
-          entry.root.position.x = target.x;
-          entry.root.position.z = target.z;
-          arrive(entry);
         }
       }
     }
 
-    var moved = Math.hypot(entry.root.position.x - beforeX, entry.root.position.z - beforeZ);
+    // A recovery jump is not walking: do not turn it into one huge stride/swing.
+    var moved = recoveredThisFrame ? 0 : Math.hypot(entry.root.position.x - beforeX, entry.root.position.z - beforeZ);
     entry.actualSpeed = dt > 0 ? moved / dt : 0;
     entry.moving = moved > 1e-7;
     updatePose(entry, dt, moved);
@@ -554,7 +656,7 @@
         byId[entry.id] = entry;
         entries.push(entry);
         group.add(entry.root);
-        updateEntry(entry, 0, 0);
+        updateEntry(entry, 0, 0, entries);
       });
       scene.add(group);
     } catch (error) {
@@ -567,6 +669,8 @@
       group: group,
       count: entries.length,
       bodyRadius: NPC_CONFIG.bodyRadius,
+      minSeparation: NPC_MIN_SEPARATION,
+      stuckRecoverySeconds: NPC_CONFIG.stuckRecoverySeconds,
       getById: function (id) { return byId[id] || null; },
       getState: function (id) {
         var entry = byId[id];
@@ -575,7 +679,7 @@
       getStates: function () { return entries.map(snapshot); },
       update: function (deltaSeconds, elapsedSeconds) {
         if (disposed) return;
-        for (var i = 0; i < entries.length; i++) updateEntry(entries[i], deltaSeconds, elapsedSeconds);
+        for (var i = 0; i < entries.length; i++) updateEntry(entries[i], deltaSeconds, elapsedSeconds, entries);
       },
       dispose: function () {
         if (disposed) return;
