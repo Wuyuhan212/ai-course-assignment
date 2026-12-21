@@ -1,5 +1,6 @@
 /*
- * src/ui.js — M2-3 NPC interaction prompt + two-tier chest-location dialogue UI.
+ * src/ui.js — M2-3 NPC interaction prompt + two-tier chest-location dialogue UI,
+ * plus M3-1 treasure prompt / minimal puzzle dialog glue (same file, additive).
  *
  * Classic same-origin script (no imports, fetch, external assets or libraries).
  * Loaded by the small bridge at the end of data/campus.js because index.html and
@@ -20,6 +21,21 @@
  * Runtime handle exposed on context.npcInteraction:
  *   { count, interactionRadius, getHintLevel(id), getState(), resetHints(),
  *     update(deltaSeconds, elapsedSeconds), dispose() }
+ *
+ * M3-1 additions (only src/ui.js + src/treasure.js are in scope):
+ *   - At the bottom of this file load data/puzzles.js + src/treasure.js as
+ *     same-origin classic scripts, then mount the "treasureInteraction" module
+ *     after the "treasure" module is running.
+ *   - A treasure prompt ("按 E 调查") + a minimal, data-driven puzzle dialog
+ *     (title, prompt, input, two progressive hints, feedback). The modal locks
+ *     movement, is not closed by backdrop clicks, submits with Enter, closes
+ *     with Esc; a correct answer calls context.treasures.openChest(id) once.
+ *   - NPC prompt and treasure prompt are mutually exclusive: while an
+ *     unopened chest is in range (or the puzzle modal is open), the NPC
+ *     prompt yields so E never opens two things at once.
+ *
+ * Runtime handle exposed on context.treasureInteraction:
+ *   { getState(), isModalOpen(), refreshPrompt(), update(), dispose() }
  */
 (function (global) {
   'use strict';
@@ -310,6 +326,376 @@
     '}'
   ].join('\n');
 
+  /* ------------------------------------------------- M3-1 prompt + puzzle UI */
+
+  var TREASURE_STYLE = [
+    '.campus-chest-prompt {',
+    '  border-color: rgba(247, 216, 139, 0.55);',
+    '}',
+    '.campus-chest-prompt .campus-npc-prompt__key {',
+    '  border-color: rgba(247, 216, 139, 0.55);',
+    '  border-bottom-color: rgba(247, 216, 139, 0.86);',
+    '  background: rgba(247, 216, 139, 0.14);',
+    '  color: #fff2cb;',
+    '}',
+    '.campus-puzzle {',
+    '  position: absolute;',
+    '  inset: 0;',
+    '  z-index: 46;',
+    '  display: flex;',
+    '  align-items: center;',
+    '  justify-content: center;',
+    '  padding: 24px;',
+    '  background: radial-gradient(circle at 50% 42%, rgba(8, 30, 35, 0.52), rgba(2, 9, 14, 0.83));',
+    '  -webkit-backdrop-filter: blur(6px);',
+    '  backdrop-filter: blur(6px);',
+    '}',
+    '.campus-puzzle[hidden] { display: none !important; }',
+    '.campus-puzzle [hidden] { display: none !important; }',
+    '.campus-puzzle__card {',
+    '  position: relative;',
+    '  width: min(660px, 100%);',
+    '  max-height: calc(100vh - 48px);',
+    '  overflow: auto;',
+    '  padding: 30px 32px 24px;',
+    '  border: 1px solid rgba(247, 216, 139, 0.38);',
+    '  border-radius: 24px;',
+    '  background: linear-gradient(155deg, rgba(17, 49, 50, 0.985) 0%, rgba(8, 26, 32, 0.99) 58%, rgba(6, 19, 25, 0.995) 100%);',
+    '  box-shadow: 0 32px 90px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.045) inset, inset 0 1px 0 rgba(255, 255, 255, 0.1);',
+    '  color: #f1f7f5;',
+    '  text-align: left;',
+    '  outline: none;',
+    '  animation: campus-npc-dialog-in 0.2s ease-out both;',
+    '}',
+    '.campus-puzzle__card::before {',
+    '  content: "";',
+    '  position: absolute;',
+    '  top: 0;',
+    '  left: 32px;',
+    '  right: 32px;',
+    '  height: 2px;',
+    '  border-radius: 0 0 2px 2px;',
+    '  background: linear-gradient(90deg, rgba(247, 216, 139, 0), rgba(247, 216, 139, 0.78), rgba(143, 227, 194, 0.65), rgba(143, 227, 194, 0));',
+    '}',
+    '.campus-puzzle__x {',
+    '  position: absolute;',
+    '  top: 15px;',
+    '  right: 15px;',
+    '  display: inline-flex;',
+    '  align-items: center;',
+    '  justify-content: center;',
+    '  width: 34px;',
+    '  height: 34px;',
+    '  padding: 0;',
+    '  border: 1px solid rgba(182, 225, 212, 0.22);',
+    '  border-radius: 50%;',
+    '  background: rgba(255, 255, 255, 0.04);',
+    '  color: #bfd9d2;',
+    '  font: 400 22px/1 "Segoe UI", system-ui, sans-serif;',
+    '  cursor: pointer;',
+    '  -webkit-appearance: none;',
+    '  appearance: none;',
+    '  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;',
+    '}',
+    '.campus-puzzle__x:hover {',
+    '  border-color: rgba(247, 216, 139, 0.65);',
+    '  background: rgba(247, 216, 139, 0.12);',
+    '  color: #fff2cf;',
+    '}',
+    '.campus-puzzle__kicker {',
+    '  margin: 0 0 8px;',
+    '  color: #f7d88b;',
+    '  font-size: 11px;',
+    '  font-weight: 600;',
+    '  letter-spacing: 0.18em;',
+    '}',
+    '.campus-puzzle__title {',
+    '  margin: 0;',
+    '  padding-right: 28px;',
+    '  color: #fffaf0;',
+    '  font-family: "STZhongsong", "Songti SC", "SimSun", "Noto Serif SC", "Source Han Serif SC", serif;',
+    '  font-size: clamp(25px, 4.5vw, 32px);',
+    '  font-weight: 700;',
+    '  line-height: 1.25;',
+    '  letter-spacing: 0.06em;',
+    '}',
+    '.campus-puzzle__meta {',
+    '  margin: 7px 0 0;',
+    '  color: #9fb9b3;',
+    '  font-size: 12.5px;',
+    '  letter-spacing: 0.04em;',
+    '}',
+    '.campus-puzzle__prompt {',
+    '  margin: 20px 0 0;',
+    '  padding: 17px 18px 18px;',
+    '  border: 1px solid rgba(143, 227, 194, 0.16);',
+    '  border-left: 3px solid rgba(247, 216, 139, 0.68);',
+    '  border-radius: 4px 14px 14px 4px;',
+    '  background: rgba(3, 15, 20, 0.43);',
+    '  color: #edf7f2;',
+    '  font: 15px/1.9 "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;',
+    '  white-space: pre-wrap;',
+    '  overflow-wrap: anywhere;',
+    '  tab-size: 4;',
+    '}',
+    '.campus-puzzle__form { margin-top: 16px; }',
+    '.campus-puzzle__label {',
+    '  display: block;',
+    '  margin: 0 0 7px;',
+    '  color: #c9dfd8;',
+    '  font-size: 12.5px;',
+    '  font-weight: 600;',
+    '  letter-spacing: 0.06em;',
+    '}',
+    '.campus-puzzle__answer-row {',
+    '  display: flex;',
+    '  gap: 10px;',
+    '  align-items: stretch;',
+    '}',
+    '.campus-puzzle__input {',
+    '  flex: 1 1 auto;',
+    '  min-width: 0;',
+    '  padding: 11px 14px;',
+    '  border: 1px solid rgba(143, 227, 194, 0.28);',
+    '  border-radius: 12px;',
+    '  background: rgba(3, 15, 20, 0.55);',
+    '  color: #f5fffa;',
+    '  font: 16px/1.4 "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;',
+    '  letter-spacing: 0.02em;',
+    '  outline: none;',
+    '  transition: border-color 0.15s ease, box-shadow 0.15s ease;',
+    '}',
+    '.campus-puzzle__input::placeholder { color: #76928c; }',
+    '.campus-puzzle__input:focus {',
+    '  border-color: #8fe3c2;',
+    '  box-shadow: 0 0 0 3px rgba(143, 227, 194, 0.14);',
+    '}',
+    '.campus-puzzle__input:disabled { opacity: 0.5; }',
+    '.campus-puzzle__submit {',
+    '  flex: 0 0 auto;',
+    '  padding: 10px 20px;',
+    '  border: 1px solid rgba(247, 216, 139, 0.55);',
+    '  border-radius: 12px;',
+    '  background: rgba(247, 216, 139, 0.13);',
+    '  color: #fff0c4;',
+    '  font: inherit;',
+    '  font-size: 13.5px;',
+    '  font-weight: 600;',
+    '  letter-spacing: 0.04em;',
+    '  cursor: pointer;',
+    '  -webkit-appearance: none;',
+    '  appearance: none;',
+    '  transition: background 0.15s ease, border-color 0.15s ease, transform 0.15s ease;',
+    '}',
+    '.campus-puzzle__submit:hover {',
+    '  border-color: rgba(247, 216, 139, 0.9);',
+    '  background: rgba(247, 216, 139, 0.22);',
+    '}',
+    '.campus-puzzle__submit:active { transform: translateY(1px); }',
+    '.campus-puzzle__submit:disabled { opacity: 0.45; cursor: default; }',
+    '.campus-puzzle__format {',
+    '  margin: 9px 0 0;',
+    '  color: #9fb9b3;',
+    '  font-size: 12.5px;',
+    '  line-height: 1.65;',
+    '}',
+    '.campus-puzzle__feedback {',
+    '  margin: 12px 0 0;',
+    '  padding: 9px 12px 10px;',
+    '  border-left: 3px solid rgba(143, 227, 194, 0.6);',
+    '  border-radius: 3px 10px 10px 3px;',
+    '  background: rgba(143, 227, 194, 0.07);',
+    '  color: #d9f4ea;',
+    '  font-size: 13.5px;',
+    '  line-height: 1.75;',
+    '}',
+    '.campus-puzzle__feedback--wrong {',
+    '  border-left-color: rgba(255, 151, 126, 0.82);',
+    '  background: rgba(255, 125, 104, 0.08);',
+    '  color: #ffd2c6;',
+    '}',
+    '.campus-puzzle__feedback--info {',
+    '  border-left-color: rgba(247, 216, 139, 0.72);',
+    '  background: rgba(247, 216, 139, 0.07);',
+    '  color: #f6e4b8;',
+    '}',
+    '.campus-puzzle__hints {',
+    '  margin-top: 17px;',
+    '  padding-top: 14px;',
+    '  border-top: 1px solid rgba(182, 225, 212, 0.12);',
+    '}',
+    '.campus-puzzle__hint-head {',
+    '  display: flex;',
+    '  align-items: center;',
+    '  justify-content: space-between;',
+    '  flex-wrap: wrap;',
+    '  gap: 8px 12px;',
+    '}',
+    '.campus-puzzle__hint-title {',
+    '  color: #b8d8cf;',
+    '  font-size: 12.5px;',
+    '  font-weight: 600;',
+    '  letter-spacing: 0.08em;',
+    '}',
+    '.campus-puzzle__hint-button {',
+    '  padding: 5px 12px;',
+    '  border: 1px solid rgba(143, 227, 194, 0.3);',
+    '  border-radius: 999px;',
+    '  background: rgba(143, 227, 194, 0.07);',
+    '  color: #b8eee0;',
+    '  font: inherit;',
+    '  font-size: 12px;',
+    '  font-weight: 600;',
+    '  cursor: pointer;',
+    '  -webkit-appearance: none;',
+    '  appearance: none;',
+    '}',
+    '.campus-puzzle__hint-button:hover { border-color: rgba(143, 227, 194, 0.72); color: #effff9; }',
+    '.campus-puzzle__hint-button:disabled { opacity: 0.5; cursor: default; }',
+    '.campus-puzzle__hint-list {',
+    '  margin: 11px 0 0;',
+    '  padding: 0;',
+    '  list-style: none;',
+    '}',
+    '.campus-puzzle__hint-item {',
+    '  margin: 0 0 8px;',
+    '  padding: 9px 12px 10px;',
+    '  border-left: 2px solid rgba(247, 216, 139, 0.58);',
+    '  border-radius: 3px 10px 10px 3px;',
+    '  background: rgba(247, 216, 139, 0.055);',
+    '}',
+    '.campus-puzzle__hint-label {',
+    '  display: block;',
+    '  margin: 0 0 2px;',
+    '  color: #f4d58a;',
+    '  font-size: 12px;',
+    '  font-weight: 600;',
+    '  letter-spacing: 0.05em;',
+    '}',
+    '.campus-puzzle__hint-text {',
+    '  margin: 0;',
+    '  color: #e2efe9;',
+    '  font-size: 13.5px;',
+    '  line-height: 1.8;',
+    '}',
+    '.campus-puzzle__success {',
+    '  margin-top: 17px;',
+    '  padding: 17px 17px 16px;',
+    '  border: 1px solid rgba(247, 216, 139, 0.36);',
+    '  border-radius: 15px;',
+    '  background: linear-gradient(130deg, rgba(247, 216, 139, 0.11), rgba(143, 227, 194, 0.055));',
+    '}',
+    '.campus-puzzle__success-kicker {',
+    '  margin: 0 0 6px;',
+    '  color: #f7d88b;',
+    '  font-size: 11px;',
+    '  font-weight: 700;',
+    '  letter-spacing: 0.14em;',
+    '}',
+    '.campus-puzzle__success-title {',
+    '  margin: 0 0 5px;',
+    '  color: #fff4d6;',
+    '  font-family: "STZhongsong", "Songti SC", "SimSun", Georgia, serif;',
+    '  font-size: 22px;',
+    '  letter-spacing: 0.05em;',
+    '}',
+    '.campus-puzzle__success-text {',
+    '  margin: 0;',
+    '  color: #e8f2ea;',
+    '  font-size: 14px;',
+    '  line-height: 1.9;',
+    '  white-space: pre-line;',
+    '}',
+    '.campus-puzzle__footer {',
+    '  display: flex;',
+    '  align-items: center;',
+    '  justify-content: space-between;',
+    '  flex-wrap: wrap;',
+    '  gap: 12px 18px;',
+    '  margin-top: 20px;',
+    '}',
+    '.campus-puzzle__keys {',
+    '  display: inline-flex;',
+    '  align-items: center;',
+    '  flex-wrap: wrap;',
+    '  gap: 6px;',
+    '  color: #9fb9b3;',
+    '  font-size: 12px;',
+    '}',
+    '.campus-puzzle__keys kbd {',
+    '  display: inline-flex;',
+    '  align-items: center;',
+    '  justify-content: center;',
+    '  min-width: 22px;',
+    '  height: 22px;',
+    '  padding: 0 6px;',
+    '  border: 1px solid rgba(143, 227, 194, 0.3);',
+    '  border-bottom-color: rgba(143, 227, 194, 0.55);',
+    '  border-radius: 6px;',
+    '  background: rgba(143, 227, 194, 0.09);',
+    '  color: #e6fff8;',
+    '  font: 600 11px/1 "Cascadia Mono", "Consolas", ui-monospace, monospace;',
+    '}',
+    '.campus-puzzle__close {',
+    '  padding: 8px 18px;',
+    '  border: 1px solid rgba(182, 225, 212, 0.3);',
+    '  border-radius: 999px;',
+    '  background: rgba(255, 255, 255, 0.035);',
+    '  color: #cfe5de;',
+    '  font: inherit;',
+    '  font-size: 13px;',
+    '  font-weight: 600;',
+    '  cursor: pointer;',
+    '  -webkit-appearance: none;',
+    '  appearance: none;',
+    '}',
+    '.campus-puzzle__close:hover { border-color: rgba(247, 216, 139, 0.7); color: #fff2cf; }',
+    '.campus-puzzle__continue {',
+    '  width: 100%;',
+    '  margin-top: 12px;',
+    '  padding: 11px 18px;',
+    '  border: 1px solid rgba(247, 216, 139, 0.5);',
+    '  border-radius: 12px;',
+    '  background: rgba(247, 216, 139, 0.14);',
+    '  color: #fff2cf;',
+    '  font: inherit;',
+    '  font-size: 14px;',
+    '  font-weight: 600;',
+    '  letter-spacing: 0.04em;',
+    '  cursor: pointer;',
+    '  -webkit-appearance: none;',
+    '  appearance: none;',
+    '}',
+    '.campus-puzzle__continue:hover { background: rgba(247, 216, 139, 0.23); border-color: rgba(247, 216, 139, 0.9); }',
+    '.campus-puzzle__x:focus-visible,',
+    '.campus-puzzle__close:focus-visible,',
+    '.campus-puzzle__submit:focus-visible,',
+    '.campus-puzzle__hint-button:focus-visible,',
+    '.campus-puzzle__continue:focus-visible { outline: 2px solid #8fe3c2; outline-offset: 3px; }',
+    '@media (max-width: 560px) {',
+    '  .campus-puzzle { padding: 10px; }',
+    '  .campus-puzzle__card {',
+    '    max-height: calc(100vh - 20px);',
+    '    padding: 23px 16px 17px;',
+    '    border-radius: 18px;',
+    '  }',
+    '  .campus-puzzle__title { font-size: 25px; }',
+    '  .campus-puzzle__prompt {',
+    '    margin-top: 15px;',
+    '    padding: 13px 13px 14px;',
+    '    font-size: 13.5px;',
+    '    line-height: 1.82;',
+    '  }',
+    '  .campus-puzzle__answer-row { flex-direction: column; }',
+    '  .campus-puzzle__submit { width: 100%; }',
+    '  .campus-puzzle__footer { align-items: flex-start; flex-direction: column; margin-top: 16px; }',
+    '}',
+    '@media (prefers-reduced-motion: reduce) {',
+    '  .campus-puzzle__card { animation: none; }',
+    '  .campus-puzzle__input, .campus-puzzle__submit, .campus-puzzle__x { transition: none; }',
+    '}'
+  ].join('\n');
+
   function positiveNumber(value, fallback) {
     var number = Number(value);
     return isFinite(number) && number > 0 ? number : fallback;
@@ -333,6 +719,15 @@
     } catch (error) {
       try { element.focus(); } catch (ignored) { /* focus is optional */ }
     }
+  }
+
+  /** M3-2-ready answer normalization (data file only declares the same rules). */
+  function normalizePuzzleAnswer(value) {
+    var text = value === undefined || value === null ? '' : String(value);
+    text = text.replace(/[\uFF01-\uFF5E]/g, function (character) {
+      return String.fromCharCode(character.charCodeAt(0) - 0xFEE0);
+    }).replace(/\u3000/g, ' ');
+    return text.replace(/\s+/g, ' ').trim().toLowerCase();
   }
 
   /* ------------------------------------------------------ data (from campus.js) */
@@ -495,6 +890,18 @@
     };
     for (var hi = 0; hi < config.dialogues.length; hi++) state.hintLevels[config.dialogues[hi].npcId] = 0;
 
+    // M3-1: while a chest is investigable, or its puzzle modal is open, E belongs
+    // to the treasure UI. NPC prompts stay hidden so only one action is offered.
+    function treasureOwnsPrompt() {
+      var interaction = context.treasureInteraction;
+      if (!interaction || typeof interaction.isModalOpen !== 'function') return false;
+      if (interaction.isModalOpen()) return true;
+      var treasure = context.treasures;
+      if (!treasure || typeof treasure.getNearestInteractable !== 'function' ||
+          !player.position || !isFinite(player.position.x) || !isFinite(player.position.z)) return false;
+      return !!treasure.getNearestInteractable(player.position.x, player.position.z);
+    }
+
     function hidePrompt() {
       if (state.promptNpcId === null && dom.prompt.hidden) return;
       state.promptNpcId = null;
@@ -522,6 +929,10 @@
     function refreshPrompt() {
       if (state.disposed) return;
       if (state.dialogueNpcId !== null) {
+        hidePrompt();
+        return;
+      }
+      if (treasureOwnsPrompt()) {
         hidePrompt();
         return;
       }
@@ -644,6 +1055,7 @@
         }
         return;
       }
+      if (treasureOwnsPrompt()) return;
       if (event.code === 'KeyE' && state.promptNpcId !== null) {
         if (event.cancelable) event.preventDefault();
         openDialogue(state.promptNpcId);
@@ -748,10 +1160,556 @@
     };
   }
 
+  /* ------------------------------------------ M3-1 chest prompt + puzzle UI */
+
+  function buildTreasureDom(doc) {
+    var mount = doc.getElementById('app') || doc.body;
+    if (!mount) throw new Error('宝箱交互界面缺少可挂载的 #app 节点。');
+
+    var style = doc.createElement('style');
+    style.id = 'campus-treasure-ui-style';
+    style.textContent = TREASURE_STYLE;
+    (doc.head || doc.documentElement).appendChild(style);
+
+    var prompt = doc.createElement('button');
+    prompt.type = 'button';
+    prompt.id = 'campus-chest-prompt';
+    prompt.className = 'campus-npc-prompt campus-chest-prompt';
+    prompt.hidden = true;
+    prompt.setAttribute('aria-live', 'polite');
+    prompt.innerHTML = [
+      '<span class="campus-npc-prompt__key" aria-hidden="true">E</span>',
+      '<span class="campus-npc-prompt__text" id="campus-chest-prompt-text"></span>',
+      '<span class="campus-npc-prompt__tap" aria-hidden="true">点击调查</span>'
+    ].join('');
+
+    var modal = doc.createElement('div');
+    modal.id = 'campus-puzzle';
+    modal.className = 'campus-puzzle';
+    modal.hidden = true;
+    modal.innerHTML = [
+      '<div class="campus-puzzle__card" role="dialog" aria-modal="true" aria-labelledby="campus-puzzle-title" aria-describedby="campus-puzzle-prompt" tabindex="-1">',
+      '  <button type="button" class="campus-puzzle__x" data-puzzle-close="icon" aria-label="关闭谜题" title="关闭谜题">×</button>',
+      '  <p class="campus-puzzle__kicker">✦ 星图宝箱 · <span id="campus-puzzle-location"></span></p>',
+      '  <h2 id="campus-puzzle-title" class="campus-puzzle__title"></h2>',
+      '  <p id="campus-puzzle-meta" class="campus-puzzle__meta"></p>',
+      '  <pre id="campus-puzzle-prompt" class="campus-puzzle__prompt"></pre>',
+      '  <form id="campus-puzzle-form" class="campus-puzzle__form" novalidate autocomplete="off">',
+      '    <label class="campus-puzzle__label" for="campus-puzzle-input">你的答案</label>',
+      '    <div class="campus-puzzle__answer-row">',
+      '      <input id="campus-puzzle-input" class="campus-puzzle__input" name="answer" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="64" aria-describedby="campus-puzzle-format">',
+      '      <button type="submit" id="campus-puzzle-submit" class="campus-puzzle__submit">提交答案</button>',
+      '    </div>',
+      '  </form>',
+      '  <p id="campus-puzzle-format" class="campus-puzzle__format"></p>',
+      '  <div id="campus-puzzle-feedback" class="campus-puzzle__feedback" role="status" aria-live="polite" hidden></div>',
+      '  <div id="campus-puzzle-hints" class="campus-puzzle__hints">',
+      '    <div class="campus-puzzle__hint-head">',
+      '      <span class="campus-puzzle__hint-title">线索提示</span>',
+      '      <button type="button" id="campus-puzzle-hint-next" class="campus-puzzle__hint-button"></button>',
+      '    </div>',
+      '    <ol id="campus-puzzle-hint-list" class="campus-puzzle__hint-list"></ol>',
+      '  </div>',
+      '  <div id="campus-puzzle-success" class="campus-puzzle__success" hidden>',
+      '    <p class="campus-puzzle__success-kicker">✦ 星图碎片到手</p>',
+      '    <h3 id="campus-puzzle-success-title" class="campus-puzzle__success-title"></h3>',
+      '    <p id="campus-puzzle-success-text" class="campus-puzzle__success-text"></p>',
+      '  </div>',
+      '  <div class="campus-puzzle__footer">',
+      '    <span class="campus-puzzle__keys"><kbd>Enter</kbd> 提交 <span>·</span> <kbd>Esc</kbd> 关闭</span>',
+      '    <button type="button" id="campus-puzzle-close" class="campus-puzzle__close" data-puzzle-close="button">先不解了</button>',
+      '  </div>',
+      '  <button type="button" id="campus-puzzle-continue" class="campus-puzzle__continue" hidden>收下碎片 · 继续探索</button>',
+      '</div>'
+    ].join('\n');
+
+    mount.appendChild(prompt);
+    mount.appendChild(modal);
+
+    var dom = {
+      mount: mount,
+      style: style,
+      prompt: prompt,
+      promptText: doc.getElementById('campus-chest-prompt-text'),
+      modal: modal,
+      card: modal.querySelector('.campus-puzzle__card'),
+      title: doc.getElementById('campus-puzzle-title'),
+      location: doc.getElementById('campus-puzzle-location'),
+      meta: doc.getElementById('campus-puzzle-meta'),
+      promptTextArea: doc.getElementById('campus-puzzle-prompt'),
+      form: doc.getElementById('campus-puzzle-form'),
+      input: doc.getElementById('campus-puzzle-input'),
+      submit: doc.getElementById('campus-puzzle-submit'),
+      format: doc.getElementById('campus-puzzle-format'),
+      feedback: doc.getElementById('campus-puzzle-feedback'),
+      hints: doc.getElementById('campus-puzzle-hints'),
+      hintNext: doc.getElementById('campus-puzzle-hint-next'),
+      hintList: doc.getElementById('campus-puzzle-hint-list'),
+      success: doc.getElementById('campus-puzzle-success'),
+      successTitle: doc.getElementById('campus-puzzle-success-title'),
+      successText: doc.getElementById('campus-puzzle-success-text'),
+      close: doc.getElementById('campus-puzzle-close'),
+      continueButton: doc.getElementById('campus-puzzle-continue'),
+      closeButtons: modal.querySelectorAll('[data-puzzle-close]')
+    };
+    if (!dom.promptText || !dom.card || !dom.title || !dom.location || !dom.meta || !dom.promptTextArea ||
+        !dom.form || !dom.input || !dom.submit || !dom.format || !dom.feedback || !dom.hints || !dom.hintNext ||
+        !dom.hintList || !dom.success || !dom.successTitle || !dom.successText || !dom.close ||
+        !dom.continueButton || dom.closeButtons.length === 0) {
+      if (prompt.parentNode) prompt.parentNode.removeChild(prompt);
+      if (modal.parentNode) modal.parentNode.removeChild(modal);
+      if (style.parentNode) style.parentNode.removeChild(style);
+      throw new Error('宝箱交互界面 DOM 创建不完整。');
+    }
+    return dom;
+  }
+
+  function createTreasureInteractionSystem(context) {
+    var doc = global.document;
+    if (!doc) throw new Error('宝箱交互界面需要 document。');
+    var data = context.scaffold && context.scaffold.data ? context.scaffold.data : global.CampusData;
+    var treasures = context.treasures;
+    var npcInteraction = context.npcInteraction;
+    var player = context.player;
+    var input = context.playerInput;
+    var cameraRig = context.playerCamera;
+    var puzzleData = global.PUZZLE_DATA;
+    if (!treasures || typeof treasures.getNearestInteractable !== 'function' || typeof treasures.openChest !== 'function') {
+      throw new Error('宝箱交互界面需要 context.treasures（M3-1）。');
+    }
+    if (!player || !player.position) throw new Error('宝箱交互界面需要 context.player。');
+    if (!input || typeof input.getAxes !== 'function') throw new Error('宝箱交互界面需要 context.playerInput。');
+    if (!puzzleData || !Array.isArray(puzzleData.puzzles) || !puzzleData.story || !Array.isArray(puzzleData.story.stages)) {
+      throw new Error('宝箱交互界面需要 data/puzzles.js 的 window.PUZZLE_DATA。');
+    }
+
+    var puzzleByChest = Object.create(null);
+    var stageById = Object.create(null);
+    var stageByChest = Object.create(null);
+    var pi;
+    for (pi = 0; pi < puzzleData.puzzles.length; pi++) {
+      var candidate = puzzleData.puzzles[pi];
+      if (candidate && candidate.chestId) puzzleByChest[candidate.chestId] = candidate;
+    }
+    for (pi = 0; pi < puzzleData.story.stages.length; pi++) {
+      var stage = puzzleData.story.stages[pi];
+      if (stage && stage.id) stageById[stage.id] = stage;
+      if (stage && stage.chestId) stageByChest[stage.chestId] = stage;
+    }
+
+    var dom = buildTreasureDom(doc);
+    var state = {
+      disposed: false,
+      promptChestId: null,
+      modalOpen: false,
+      modalChestId: null,
+      puzzle: null,
+      solved: false,
+      hintsShown: 0,
+      feedbackKind: '',
+      inputLocked: false,
+      baseGetAxes: null
+    };
+
+    function hidePrompt() {
+      if (state.promptChestId === null && dom.prompt.hidden) return;
+      state.promptChestId = null;
+      dom.prompt.hidden = true;
+      dom.prompt.removeAttribute('data-chest-id');
+    }
+
+    function showPrompt(chest) {
+      var label = '按 E 调查「' + chest.name + '」';
+      if (dom.promptText.textContent !== label) dom.promptText.textContent = label;
+      dom.prompt.setAttribute('aria-label', label + '，也可以点击提示打开谜题');
+      dom.prompt.setAttribute('data-chest-id', chest.id);
+      dom.prompt.hidden = false;
+      state.promptChestId = chest.id;
+    }
+
+    function refreshPrompt() {
+      if (state.disposed) return;
+      if (state.modalOpen) {
+        hidePrompt();
+        return;
+      }
+      if (npcInteraction && typeof npcInteraction.getState === 'function') {
+        var npcState = npcInteraction.getState();
+        if (npcState && npcState.open) {
+          hidePrompt();
+          return;
+        }
+      }
+      var position = player.position;
+      if (!position || !isFinite(position.x) || !isFinite(position.z)) {
+        hidePrompt();
+        return;
+      }
+      var chest = treasures.getNearestInteractable(position.x, position.z);
+      if (!chest) {
+        hidePrompt();
+        return;
+      }
+      if (state.promptChestId !== chest.id || dom.prompt.hidden) showPrompt(chest);
+    }
+
+    function setFeedback(kind, text) {
+      if (!text) {
+        state.feedbackKind = '';
+        dom.feedback.hidden = true;
+        dom.feedback.textContent = '';
+        dom.feedback.className = 'campus-puzzle__feedback';
+        return;
+      }
+      state.feedbackKind = kind;
+      dom.feedback.className = 'campus-puzzle__feedback campus-puzzle__feedback--' + kind;
+      dom.feedback.textContent = text;
+      dom.feedback.hidden = false;
+    }
+
+    function updateHintButton() {
+      var hints = state.puzzle && Array.isArray(state.puzzle.hints) ? state.puzzle.hints : [];
+      if (!hints.length || state.hintsShown >= hints.length) {
+        dom.hintNext.disabled = true;
+        dom.hintNext.textContent = hints.length ? '提示已全部显示' : '暂无提示';
+      } else {
+        dom.hintNext.disabled = false;
+        dom.hintNext.textContent = '显示提示 ' + (state.hintsShown + 1) + ' / ' + hints.length;
+      }
+    }
+
+    function revealNextHint() {
+      if (!state.modalOpen || state.solved || !state.puzzle) return;
+      var hints = Array.isArray(state.puzzle.hints) ? state.puzzle.hints : [];
+      if (state.hintsShown >= hints.length) return;
+      var hint = hints[state.hintsShown];
+      state.hintsShown += 1;
+      var item = doc.createElement('li');
+      item.className = 'campus-puzzle__hint-item';
+      var label = doc.createElement('span');
+      label.className = 'campus-puzzle__hint-label';
+      label.textContent = '提示 ' + (hint.level || state.hintsShown) + ' · ' + (hint.label || '');
+      var text = doc.createElement('p');
+      text.className = 'campus-puzzle__hint-text';
+      text.textContent = hint.text || '';
+      item.appendChild(label);
+      item.appendChild(text);
+      dom.hintList.appendChild(item);
+      updateHintButton();
+    }
+
+    function lockInput() {
+      if (state.inputLocked) return;
+      state.baseGetAxes = input.getAxes;
+      input.getAxes = function () { return { x: 0, z: 0 }; };
+      state.inputLocked = true;
+      if (typeof input.clear === 'function') input.clear();
+      if (cameraRig && typeof cameraRig.cancelDrag === 'function') cameraRig.cancelDrag();
+    }
+
+    function unlockInput() {
+      if (state.inputLocked) {
+        input.getAxes = state.baseGetAxes;
+        state.baseGetAxes = null;
+        state.inputLocked = false;
+      }
+      if (typeof input.clear === 'function') input.clear();
+    }
+
+    function openPuzzle(chestId) {
+      if (state.disposed || state.modalOpen) return false;
+      if (npcInteraction && typeof npcInteraction.getState === 'function') {
+        var npcState = npcInteraction.getState();
+        if (npcState && npcState.open) return false;
+      }
+      var chest = treasures.getState(chestId);
+      var puzzle = puzzleByChest[chestId];
+      if (!chest || chest.opened || !puzzle) return false;
+
+      state.modalOpen = true;
+      state.modalChestId = chestId;
+      state.puzzle = puzzle;
+      state.solved = false;
+      state.hintsShown = 0;
+      hidePrompt();
+
+      dom.title.textContent = puzzle.title || '星图谜题';
+      dom.location.textContent = chest.locationName || puzzle.locationName || '';
+      dom.meta.textContent = [puzzle.typeLabel || puzzle.type || '', puzzle.difficultyLabel || '',
+        puzzle.estimatedMinutes ? '约 ' + puzzle.estimatedMinutes + ' 分钟' : ''].filter(function (part) { return !!part; }).join(' · ');
+      dom.promptTextArea.textContent = puzzle.prompt || '';
+      dom.format.textContent = puzzle.answerFormat ? '作答格式：' + puzzle.answerFormat : '';
+      dom.input.value = '';
+      dom.input.placeholder = puzzle.answerFormat || '输入你的答案';
+      dom.input.disabled = false;
+      dom.submit.disabled = false;
+      dom.form.hidden = false;
+      dom.hints.hidden = false;
+      dom.hintList.textContent = '';
+      dom.hintNext.disabled = false;
+      dom.success.hidden = true;
+      dom.successTitle.textContent = '';
+      dom.successText.textContent = '';
+      dom.continueButton.hidden = true;
+      dom.continueButton.textContent = '收下碎片 · 继续探索';
+      dom.close.hidden = false;
+      setFeedback('', '');
+      updateHintButton();
+      dom.modal.setAttribute('data-chest-id', chestId);
+      dom.modal.setAttribute('data-puzzle-id', puzzle.id);
+      dom.modal.removeAttribute('data-solved');
+      dom.modal.hidden = false;
+      try { dom.card.scrollTop = 0; } catch (ignored) { /* scroll is optional */ }
+      lockInput();
+      focusElement(dom.input);
+      try { dom.input.select(); } catch (ignored) { /* select is optional */ }
+      return true;
+    }
+
+    function closePuzzle() {
+      if (!state.modalOpen) return false;
+      state.modalOpen = false;
+      state.modalChestId = null;
+      state.puzzle = null;
+      state.solved = false;
+      state.hintsShown = 0;
+      dom.modal.hidden = true;
+      dom.modal.removeAttribute('data-chest-id');
+      dom.modal.removeAttribute('data-puzzle-id');
+      dom.modal.removeAttribute('data-solved');
+      dom.form.hidden = false;
+      dom.hints.hidden = false;
+      dom.hintList.textContent = '';
+      dom.success.hidden = true;
+      dom.continueButton.hidden = true;
+      dom.close.hidden = false;
+      dom.input.disabled = false;
+      dom.submit.disabled = false;
+      dom.input.value = '';
+      setFeedback('', '');
+      unlockInput();
+      focusElement(context.canvas);
+      refreshPrompt();
+      return true;
+    }
+
+    function showSolved(puzzle, chestId) {
+      state.solved = true;
+      var stage = stageById[puzzle.storyStageId] || stageByChest[chestId] || null;
+      dom.input.disabled = true;
+      dom.submit.disabled = true;
+      dom.hintNext.disabled = true;
+      dom.form.hidden = true;
+      dom.hints.hidden = true;
+      dom.close.hidden = true;
+      setFeedback('', '');
+      dom.successTitle.textContent = stage && stage.fragmentName ? '星图碎片 · ' + stage.fragmentName : '答案正确';
+      var lines = [];
+      if (puzzle.feedback && puzzle.feedback.correct) lines.push(puzzle.feedback.correct);
+      if (stage && stage.title) lines.push(stage.title);
+      if (stage && stage.text) lines.push(stage.text);
+      dom.successText.textContent = lines.join('\n');
+      dom.success.hidden = false;
+      dom.continueButton.textContent = '收下碎片 · 继续探索';
+      dom.continueButton.hidden = false;
+      dom.modal.setAttribute('data-solved', 'true');
+      focusElement(dom.continueButton);
+    }
+
+    function submitAnswer() {
+      if (!state.modalOpen || state.solved || !state.puzzle) return;
+      var puzzle = state.puzzle;
+      var normalized = normalizePuzzleAnswer(dom.input.value);
+      if (!normalized) {
+        setFeedback('info', '先在输入框里写下你的答案。');
+        focusElement(dom.input);
+        return;
+      }
+      var accepted = Array.isArray(puzzle.acceptedAnswers) ? puzzle.acceptedAnswers : [];
+      var correct = false;
+      for (var ai = 0; ai < accepted.length; ai++) {
+        if (normalizePuzzleAnswer(accepted[ai]) === normalized) {
+          correct = true;
+          break;
+        }
+      }
+      if (!correct && normalizePuzzleAnswer(puzzle.answer) === normalized) correct = true;
+      if (!correct) {
+        setFeedback('wrong', (puzzle.feedback && puzzle.feedback.wrong) || '答案还不对，再想想。');
+        focusElement(dom.input);
+        try { dom.input.select(); } catch (ignored) { /* select is optional */ }
+        return;
+      }
+
+      // The treasure system is the single source of truth: openChest returns true
+      // exactly once per chest, so a repeated correct answer cannot award twice.
+      var firstOpen = treasures.openChest(state.modalChestId);
+      if (!firstOpen) {
+        state.solved = true;
+        dom.input.disabled = true;
+        dom.submit.disabled = true;
+        dom.hintNext.disabled = true;
+        dom.form.hidden = true;
+        dom.hints.hidden = true;
+        dom.close.hidden = true;
+        setFeedback('', '');
+        dom.successTitle.textContent = '宝箱已开启';
+        dom.successText.textContent = '这只宝箱的星图碎片已经领取过了，不会重复获得。';
+        dom.success.hidden = false;
+        dom.continueButton.textContent = '继续探索';
+        dom.continueButton.hidden = false;
+        dom.modal.setAttribute('data-solved', 'true');
+        focusElement(dom.continueButton);
+        return;
+      }
+      showSolved(puzzle, state.modalChestId);
+    }
+
+    function onPromptClick(event) {
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
+      if (state.modalOpen || state.promptChestId === null) return;
+      openPuzzle(state.promptChestId);
+    }
+
+    function onCloseClick(event) {
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
+      closePuzzle();
+    }
+
+    function onContinueClick(event) {
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
+      closePuzzle();
+    }
+
+    function onHintClick(event) {
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
+      revealNextHint();
+    }
+
+    function onSubmit(event) {
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
+      submitAnswer();
+    }
+
+    function onKeyDown(event) {
+      if (state.disposed) return;
+      if (event.isComposing || event.keyCode === 229) return;
+      if (!state.modalOpen) {
+        if (event.code === 'KeyE' && !event.repeat && !event.ctrlKey && !event.metaKey && !event.altKey &&
+            state.promptChestId !== null && !isEditableTarget(event.target)) {
+          if (event.cancelable) event.preventDefault();
+          openPuzzle(state.promptChestId);
+        }
+        return;
+      }
+      if (event.repeat) return;
+      if (event.code === 'Escape' || event.key === 'Escape') {
+        if (event.cancelable) event.preventDefault();
+        closePuzzle();
+        return;
+      }
+      if (!state.solved && event.target === dom.input && (event.code === 'Enter' || event.key === 'Enter')) {
+        if (event.ctrlKey || event.metaKey || event.altKey) return;
+        if (event.cancelable) event.preventDefault();
+        submitAnswer();
+      }
+    }
+
+    global.addEventListener('keydown', onKeyDown);
+    dom.prompt.addEventListener('click', onPromptClick);
+    dom.form.addEventListener('submit', onSubmit);
+    dom.hintNext.addEventListener('click', onHintClick);
+    dom.continueButton.addEventListener('click', onContinueClick);
+    var cbi;
+    for (cbi = 0; cbi < dom.closeButtons.length; cbi++) dom.closeButtons[cbi].addEventListener('click', onCloseClick);
+
+    refreshPrompt();
+
+    function getState() {
+      var hints = state.puzzle && Array.isArray(state.puzzle.hints) ? state.puzzle.hints : [];
+      return {
+        promptVisible: state.promptChestId !== null && !dom.prompt.hidden,
+        promptChestId: state.promptChestId,
+        promptText: state.promptChestId !== null ? dom.promptText.textContent : null,
+        modalOpen: state.modalOpen,
+        modalChestId: state.modalChestId,
+        puzzleId: state.puzzle ? state.puzzle.id : null,
+        puzzleTitle: state.puzzle ? state.puzzle.title : null,
+        solved: state.solved,
+        hintsShown: state.hintsShown,
+        hintCount: hints.length,
+        inputValue: dom.input.value,
+        feedbackKind: state.feedbackKind,
+        feedbackText: dom.feedback.hidden ? null : dom.feedback.textContent,
+        inputLocked: state.inputLocked
+      };
+    }
+
+    function dispose() {
+      if (state.disposed) return;
+      state.disposed = true;
+      if (state.inputLocked) {
+        input.getAxes = state.baseGetAxes;
+        state.baseGetAxes = null;
+        state.inputLocked = false;
+      }
+      if (typeof input.clear === 'function') input.clear();
+      global.removeEventListener('keydown', onKeyDown);
+      dom.prompt.removeEventListener('click', onPromptClick);
+      dom.form.removeEventListener('submit', onSubmit);
+      dom.hintNext.removeEventListener('click', onHintClick);
+      dom.continueButton.removeEventListener('click', onContinueClick);
+      for (var di = 0; di < dom.closeButtons.length; di++) dom.closeButtons[di].removeEventListener('click', onCloseClick);
+      state.modalOpen = false;
+      state.modalChestId = null;
+      state.puzzle = null;
+      state.promptChestId = null;
+      dom.prompt.hidden = true;
+      dom.modal.hidden = true;
+      if (dom.prompt.parentNode) dom.prompt.parentNode.removeChild(dom.prompt);
+      if (dom.modal.parentNode) dom.modal.parentNode.removeChild(dom.modal);
+      if (dom.style.parentNode) dom.style.parentNode.removeChild(dom.style);
+    }
+
+    return {
+      getState: getState,
+      isModalOpen: function () { return state.modalOpen; },
+      refreshPrompt: refreshPrompt,
+      openPuzzle: openPuzzle,
+      closePuzzle: closePuzzle,
+      update: function () { refreshPrompt(); },
+      dispose: dispose
+    };
+  }
+
+  function createTreasureInteractionModule() {
+    var system = null;
+    return {
+      init: function (context) {
+        if (system) return;
+        system = createTreasureInteractionSystem(context);
+        context.treasureInteraction = system;
+      },
+      update: function () {
+        if (system) system.update();
+      },
+      dispose: function (context) {
+        if (!system) return;
+        var disposing = system;
+        system = null;
+        if (context.treasureInteraction === disposing) context.treasureInteraction = null;
+        disposing.dispose();
+      }
+    };
+  }
+
   global.CampusNpcUI = Object.freeze({
     createModule: createModule,
+    createTreasureInteractionModule: createTreasureInteractionModule,
+    normalizePuzzleAnswer: normalizePuzzleAnswer,
     UI_CONFIG: UI_CONFIG
   });
+  global.CampusTreasureUI = global.CampusNpcUI;
 
   // index.html is outside the M2-3 file set, so data/campus.js appends this file
   // as a same-origin classic script. Mount through the existing public API once
@@ -797,5 +1755,89 @@
       autoMountWhenReady();
     }, 40);
     autoMountWhenReady();
+  }
+
+  /* ------------------------------------- M3-1 script loading + auto-mount */
+
+  var UI_SCRIPT_URL = (typeof document !== 'undefined' && document.currentScript && document.currentScript.src) ||
+    (typeof document !== 'undefined' ? new URL('src/ui.js', document.baseURI).href : '');
+  var TREASURE_SCRIPT_URL = UI_SCRIPT_URL ? new URL('treasure.js', UI_SCRIPT_URL).href : '';
+  var PUZZLE_DATA_URL = UI_SCRIPT_URL ? new URL('../data/puzzles.js', UI_SCRIPT_URL).href : '';
+
+  function loadTreasureDependencies() {
+    if (typeof document === 'undefined' || !TREASURE_SCRIPT_URL) return;
+    var doc = document;
+
+    function loadTreasureScript() {
+      if (global.CampusTreasure || doc.querySelector('script[data-campus-treasure-loader]')) return;
+      var treasureScript = doc.createElement('script');
+      treasureScript.src = TREASURE_SCRIPT_URL;
+      treasureScript.async = false;
+      treasureScript.setAttribute('data-campus-treasure-loader', 'm3-1');
+      treasureScript.onerror = function () {
+        console.error('[CampusTreasureUI] 无法加载 src/treasure.js。');
+      };
+      (doc.head || doc.documentElement).appendChild(treasureScript);
+    }
+
+    if (global.PUZZLE_DATA) {
+      loadTreasureScript();
+      return;
+    }
+    if (doc.querySelector('script[data-campus-puzzle-data-loader]')) return;
+    var dataScript = doc.createElement('script');
+    dataScript.src = PUZZLE_DATA_URL;
+    dataScript.async = false;
+    dataScript.setAttribute('data-campus-puzzle-data-loader', 'm3-1');
+    dataScript.onload = loadTreasureScript;
+    dataScript.onerror = function () {
+      console.error('[CampusTreasureUI] 无法加载 data/puzzles.js。');
+    };
+    (doc.head || doc.documentElement).appendChild(dataScript);
+  }
+
+  var treasureUiAutoMountTimer = 0;
+  function stopTreasureUiAutoMountTimer() {
+    if (treasureUiAutoMountTimer) {
+      global.clearInterval(treasureUiAutoMountTimer);
+      treasureUiAutoMountTimer = 0;
+    }
+  }
+  function autoMountTreasureUiWhenReady() {
+    var app = global.CampusGame;
+    if (!app || typeof app.registerModule !== 'function' || typeof app.getModuleNames !== 'function' ||
+        typeof app.isRunning !== 'function' || !app.isRunning()) return false;
+    if (typeof app.isDisposed === 'function' && app.isDisposed()) return false;
+    var names = app.getModuleNames();
+    if (names.indexOf('treasureInteraction') !== -1) {
+      stopTreasureUiAutoMountTimer();
+      return true;
+    }
+    if (names.indexOf('npcInteraction') === -1 || names.indexOf('treasure') === -1) return false;
+    if (!app.context || !app.context.treasures || !app.context.npcInteraction) return false;
+    if (!global.PUZZLE_DATA || !Array.isArray(global.PUZZLE_DATA.puzzles) || !global.PUZZLE_DATA.story) return false;
+    try {
+      app.registerModule('treasureInteraction', createTreasureInteractionModule());
+      stopTreasureUiAutoMountTimer();
+      console.info('[CampusTreasureUI] M3-1 宝箱交互界面已启动：靠近宝箱按 E 调查并打开对应谜题。');
+      return true;
+    } catch (error) {
+      stopTreasureUiAutoMountTimer();
+      console.error('[CampusTreasureUI] 宝箱交互界面挂载失败：' + (error && error.message ? error.message : error), error);
+      return true;
+    }
+  }
+
+  if (typeof document !== 'undefined' && typeof global.setInterval === 'function') {
+    loadTreasureDependencies();
+    treasureUiAutoMountTimer = global.setInterval(function () {
+      var appState = document.documentElement ? document.documentElement.getAttribute('data-app-state') : '';
+      if (appState === 'error' || appState === 'disposed') {
+        stopTreasureUiAutoMountTimer();
+        return;
+      }
+      autoMountTreasureUiWhenReady();
+    }, 40);
+    autoMountTreasureUiWhenReady();
   }
 })(typeof window !== 'undefined' ? window : globalThis);
