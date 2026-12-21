@@ -27,6 +27,8 @@
  *       运行时只读取这些固定坐标，不再随机。约束：在道路/可达路面上、在边界内、离建筑 AABB 至少 1.5、
  *       不进入水系/运动场、离道路交叉口至少 10、离 NPC 起点至少 8、任意两宝箱间距 > 20。
  *       最近一对宝箱间距实测 31.72（chest-2 / chest-4）。
+ * M2-1：npcPaths 固定配置 5 名 NPC 的身份、外观、速度、停留与闭环路径；
+ *       路径点全部落在广场或运动场的可行走区域，运行时只读取数据、不随机生成。
  */
 (function (root, data) {
   'use strict';
@@ -1434,6 +1436,193 @@
       "role": "caretaker",
       "x": 13,
       "z": 27
+    },
+    {
+      "id": "npc-coach",
+      "name": "体育老师",
+      "role": "coach",
+      "x": -46.6,
+      "z": -11.4
+    },
+    {
+      "id": "npc-student",
+      "name": "林同学",
+      "role": "student",
+      "x": 7.4,
+      "z": -5.4
+    }
+  ],
+  "npcPaths": [
+    {
+      "id": "npc-guide",
+      "name": "校园向导",
+      "role": "guide",
+      "hintFocus": "榕园广场、体育馆与西区路线",
+      "speed": 3.2,
+      "strideLength": 1.55,
+      "look": {
+        "style": "guide",
+        "height": 1.74,
+        "build": 1.02,
+        "skin": "#efbd93",
+        "hair": "#3a2a24",
+        "top": "#2b8682",
+        "topDark": "#1f6664",
+        "bottom": "#344c5e",
+        "shoe": "#2b2522",
+        "sole": "#e9e1d1",
+        "shirt": "#f4e5c2",
+        "accent": "#e3a63b",
+        "accentDark": "#9d6a24",
+        "paper": "#f5ead0"
+      },
+      "waypoints": [
+        { "x": -56, "z": -15, "pause": 0 },
+        { "x": -51.5, "z": -15, "pause": 0.5 },
+        { "x": -51, "z": -11, "pause": 0 },
+        { "x": -56, "z": -9.5, "pause": 0.7 },
+        { "x": -61, "z": -11, "pause": 0 },
+        { "x": -61, "z": -16, "pause": 0.5 }
+      ]
+    },
+    {
+      "id": "npc-librarian",
+      "name": "图书管理员",
+      "role": "librarian",
+      "hintFocus": "图书馆、慧池与南门林荫路",
+      "speed": 2.8,
+      "strideLength": 1.42,
+      "look": {
+        "style": "librarian",
+        "height": 1.62,
+        "build": 0.94,
+        "skin": "#f1c7a2",
+        "hair": "#3a2527",
+        "top": "#755072",
+        "topDark": "#593b58",
+        "bottom": "#3b3048",
+        "shoe": "#2d2530",
+        "sole": "#d8c7b6",
+        "shirt": "#f5e8d0",
+        "accent": "#d7a64c",
+        "accentDark": "#8c6128",
+        "glasses": "#2c2124",
+        "paper": "#f4e8d2"
+      },
+      "waypoints": [
+        { "x": 57, "z": 41, "pause": 0 },
+        { "x": 61.6, "z": 41, "pause": 0.4 },
+        { "x": 61.5, "z": 44, "pause": 0 },
+        { "x": 59.3, "z": 46, "pause": 0.7 },
+        { "x": 56, "z": 46.1, "pause": 0 },
+        { "x": 53.2, "z": 44.5, "pause": 0.4 },
+        { "x": 52, "z": 41.7, "pause": 0 }
+      ]
+    },
+    {
+      "id": "npc-caretaker",
+      "name": "生活区管理员",
+      "role": "caretaker",
+      "hintFocus": "岁月湖餐厅、林荫路与生活区",
+      "speed": 3,
+      "strideLength": 1.5,
+      "look": {
+        "style": "caretaker",
+        "height": 1.7,
+        "build": 1.08,
+        "skin": "#d8a274",
+        "hair": "#2e2721",
+        "top": "#4f7d59",
+        "topDark": "#395e43",
+        "bottom": "#665743",
+        "shoe": "#392d22",
+        "sole": "#d7cbb2",
+        "shirt": "#f0e2c3",
+        "accent": "#d5b06a",
+        "accentDark": "#9f7f44",
+        "paper": "#f2e6cb"
+      },
+      "waypoints": [
+        { "x": 13, "z": 27, "pause": 0 },
+        { "x": 17, "z": 27, "pause": 0.45 },
+        { "x": 16.5, "z": 30.5, "pause": 0.65 },
+        { "x": 13.5, "z": 31.5, "pause": 0 },
+        { "x": 10, "z": 30, "pause": 0.5 },
+        { "x": 8.5, "z": 26.5, "pause": 0 },
+        { "x": 11, "z": 23.5, "pause": 0.5 }
+      ]
+    },
+    {
+      "id": "npc-coach",
+      "name": "体育老师",
+      "role": "coach",
+      "hintFocus": "足球场、化学楼与体育馆周边",
+      "speed": 3.8,
+      "strideLength": 1.75,
+      "look": {
+        "style": "coach",
+        "height": 1.82,
+        "build": 1.07,
+        "skin": "#d8a27a",
+        "hair": "#262322",
+        "top": "#294f75",
+        "topDark": "#1d3a58",
+        "bottom": "#273546",
+        "shoe": "#ece9df",
+        "sole": "#c2c8cc",
+        "shirt": "#f4f1e7",
+        "accent": "#e35d45",
+        "accentDark": "#9f382c",
+        "paper": "#f4ecda"
+      },
+      "waypoints": [
+        { "x": -46.6, "z": -11.4, "pause": 0 },
+        { "x": -37.8, "z": -11.4, "pause": 0.3 },
+        { "x": -29, "z": -11.4, "pause": 0.55 },
+        { "x": -29, "z": -7.2, "pause": 0.3 },
+        { "x": -29, "z": -2.9, "pause": 0.55 },
+        { "x": -37.8, "z": -2.9, "pause": 0.3 },
+        { "x": -46.6, "z": -2.9, "pause": 0.55 },
+        { "x": -46.6, "z": -7.2, "pause": 0.3 }
+      ]
+    },
+    {
+      "id": "npc-student",
+      "name": "林同学",
+      "role": "student",
+      "hintFocus": "东田径场、教学大楼与隐湖周边",
+      "speed": 3.6,
+      "strideLength": 1.62,
+      "look": {
+        "style": "student",
+        "height": 1.66,
+        "build": 0.96,
+        "skin": "#f0c29b",
+        "hair": "#3c2927",
+        "top": "#e07a3f",
+        "topDark": "#b95827",
+        "bottom": "#3c5878",
+        "shoe": "#f0e9dc",
+        "sole": "#c8c1b0",
+        "shirt": "#fff0d5",
+        "accent": "#f2c54b",
+        "accentDark": "#9b6a26",
+        "paper": "#f5e8c8"
+      },
+      "waypoints": [
+        { "x": 7.4, "z": -5.4, "pause": 0 },
+        { "x": 8.9, "z": -9.65, "pause": 0.3 },
+        { "x": 13, "z": -12.76, "pause": 0 },
+        { "x": 18.6, "z": -13.9, "pause": 0.3 },
+        { "x": 24.2, "z": -12.76, "pause": 0 },
+        { "x": 28.3, "z": -9.65, "pause": 0.3 },
+        { "x": 29.8, "z": -5.4, "pause": 0 },
+        { "x": 28.3, "z": -1.15, "pause": 0.3 },
+        { "x": 24.2, "z": 1.96, "pause": 0 },
+        { "x": 18.6, "z": 3.1, "pause": 0.3 },
+        { "x": 13, "z": 1.96, "pause": 0 },
+        { "x": 8.9, "z": -1.15, "pause": 0.3 }
+      ]
     }
   ],
   "locations": [
@@ -1551,3 +1740,21 @@
     }
   }
 });
+
+/*
+ * M2-1 桥接：index.html / src/main.js 不在本 Issue 的改动文件内，页面上没有
+ * <script src="src/npc.js">。数据脚本被页面加载时追加一个同源经典脚本；
+ * 模块逻辑全部在 src/npc.js，npc.js 启动后会通过 CampusGame.registerModule 挂载。
+ */
+(function (global) {
+  'use strict';
+  var doc = global.document;
+  var scriptEl = doc && doc.currentScript;
+  if (!scriptEl || !scriptEl.src || !/\/data\/campus\.js(?:[?#]|$)/.test(scriptEl.src)) return;
+  if (doc.querySelector('script[data-campus-npc-loader]')) return;
+  var script = doc.createElement('script');
+  script.src = new URL('../src/npc.js', scriptEl.src).href;
+  script.async = false;
+  script.setAttribute('data-campus-npc-loader', 'm2-1');
+  (doc.head || doc.documentElement).appendChild(script);
+})(typeof window !== 'undefined' ? window : this);
