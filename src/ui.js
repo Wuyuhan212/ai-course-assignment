@@ -2460,7 +2460,7 @@
       state.restoring = true;
       for (var ri = 0; ri < openedIds.length; ri++) {
         var existing = treasures.getState(openedIds[ri]);
-        if (existing && !existing.opened) treasures.openChest(openedIds[ri]);
+        if (existing && !existing.opened) treasures.openChest(openedIds[ri], { restore: true });
       }
       state.restoring = false;
       var progress = treasures.getProgress();

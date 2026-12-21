@@ -17,6 +17,10 @@
  *   答对谜题后（openChest / markOpened）：箱盖向后打开、发光停止、整体变暗；
  *   已开启的宝箱不再提供调查提示，也不会再次发放碎片。
  *
+ * M4-2（仍在本模块内追加，不改坐标/交互/谜题/HUD/时段逻辑）：
+ *   未开启宝箱进入显现范围或已有解锁标记时显示柔和金色光柱，开启后关闭，
+ *   重置后按初始规则恢复；首次真实开启时播放一次约 1.35 秒金色粒子并回收。
+ *
  * 旧 M0 的 ChestPlaceholders 与「宝箱 N」标签只是占位，本模块初始化后把它们隐藏，
  * 换成真正的可开合宝箱；不移动任何坐标，不新增小地图。
  *
@@ -27,7 +31,7 @@
  *   getStates()                 -> 5 个快照
  *   getNearestInteractable(x,z) -> 当前可调查的最近宝箱快照，或 null
  *   getPromptState(x,z)         -> { chestId, name, text:'按 E 调查' } 或 null
- *   openChest(id) / markOpened(id) -> 首次开启返回 true，之后一律 false
+ *   openChest(id, {restore:true}) / markOpened(...) -> 首次开启返回 true，之后一律 false；restore 只恢复状态、不播放开箱粒子
  *   getProgress()               -> { opened, total, fragments:[{chestId, fragmentId, fragmentName}] }
  *   subscribe(listener)         -> 监听 opened / reset 事件，返回取消订阅函数
  *   resetAll()                  -> 全部恢复未开启（M3-3 重开可调用）
@@ -46,6 +50,11 @@
     lidOpenAngle: 1.95,
     revealResponse: 10,
     markResponse: 8,
+    beamResponse: 6,
+    beamOuterOpacity: 0.16,
+    beamCoreOpacity: 0.28,
+    burstDuration: 1.35,
+    burstParticleCount: 18,
     // Sparse exception requested for the library chest: it still unlocks after the
     // matching NPC's second talk, but its marker/pillar is shown only while the
     // player is close enough for the chest to be revealed (<= revealRadius).
@@ -61,8 +70,99 @@
     gem: 0x74e6cb,
     glow: 0xffd983,
     marker: 0xffe19a,
-    faint: 0xffe7ae
+    faint: 0xffe7ae,
+    beam: 0xffd47a,
+    beamCore: 0xfff2c4,
+    burst: 0xffd36a
   });
+
+  var CHEST_FX_STYLE_ID = 'campus-chest-fx-style';
+  var CHEST_FX_STYLE = [
+    '.campus-chest-open-fx{position:fixed;inset:0;z-index:66;overflow:hidden;pointer-events:none;contain:strict}',
+    '.campus-chest-open-fx[hidden]{display:none !important}',
+    '.campus-chest-open-fx__dot{position:absolute;left:0;top:0;width:8px;height:8px;margin:-4px 0 0 -4px;border-radius:50%;background:radial-gradient(circle,#fff6c8 0%,#ffd76a 38%,rgba(255,190,70,0) 72%);box-shadow:0 0 8px rgba(255,206,96,.9),0 0 16px rgba(255,170,50,.45);opacity:0;will-change:transform,opacity;pointer-events:none}'
+  ].join('');
+
+  function hasCampusOverlay() {
+    var doc = global.document;
+    if (!doc || typeof doc.querySelector !== 'function') return false;
+    return !!(doc.querySelector('.campus-screen:not([hidden])') || doc.querySelector('.campus-puzzle:not([hidden])'));
+  }
+
+  function ensureChestFxStyle() {
+    var doc = global.document;
+    if (!doc || doc.getElementById(CHEST_FX_STYLE_ID)) return;
+    var style = doc.createElement('style');
+    style.id = CHEST_FX_STYLE_ID;
+    style.textContent = CHEST_FX_STYLE;
+    (doc.head || doc.documentElement).appendChild(style);
+  }
+
+  function ensureDomBurst(entry) {
+    if (entry.domBurst) return entry.domBurst;
+    var doc = global.document;
+    if (!doc) return null;
+    var mount = doc.getElementById('app') || doc.body || doc.documentElement;
+    if (!mount) return null;
+    ensureChestFxStyle();
+    var layer = doc.createElement('div');
+    layer.className = 'campus-chest-open-fx';
+    layer.setAttribute('aria-hidden', 'true');
+    layer.hidden = true;
+    var dots = [];
+    for (var i = 0; i < TREASURE_CONFIG.burstParticleCount; i++) {
+      var dot = doc.createElement('span');
+      dot.className = 'campus-chest-open-fx__dot';
+      layer.appendChild(dot);
+      dots.push(dot);
+    }
+    mount.appendChild(layer);
+    entry.domBurst = layer;
+    entry.domDots = dots;
+    return layer;
+  }
+
+  function projectChestPoint(entry) {
+    var w = global.innerWidth || 1;
+    var h = global.innerHeight || 1;
+    if (!entry.camera || !entry.screenVector) return { x: w / 2, y: h * 0.55 };
+    entry.screenVector.set(entry.definition.x, 1.25, entry.definition.z).project(entry.camera);
+    var x = (entry.screenVector.x * 0.5 + 0.5) * w;
+    var y = (-entry.screenVector.y * 0.5 + 0.5) * h;
+    if (!isFinite(x) || !isFinite(y) || entry.screenVector.z > 1) return { x: w / 2, y: h * 0.55 };
+    return { x: x, y: y };
+  }
+
+  function updateDomBurst(entry, t) {
+    if (!hasCampusOverlay()) {
+      if (entry.domBurstVisible) {
+        entry.domBurstVisible = false;
+        if (entry.domBurst) entry.domBurst.hidden = true;
+      }
+      return;
+    }
+    var layer = ensureDomBurst(entry);
+    if (!layer) return;
+    if (!entry.domBurstVisible) {
+      entry.domBurstVisible = true;
+      entry.domOrigin = projectChestPoint(entry);
+      layer.hidden = false;
+    }
+    var origin = entry.domOrigin;
+    var pxPerUnit = Math.max(34, Math.min(64, (global.innerHeight || 900) / 18));
+    var ease = 1 - Math.pow(1 - t, 2);
+    var fade = Math.pow(1 - t, 1.35);
+    for (var i = 0; i < entry.domDots.length; i++) {
+      var layout = entry.burstParticles[i].userData.layout;
+      var radius = 0.16 + layout.radius * ease;
+      var x = origin.x + Math.cos(layout.angle) * radius * pxPerUnit;
+      var y = origin.y - (layout.lift * ease - 0.75 * t * t) * pxPerUnit;
+      var scale = layout.size * (0.55 + 0.45 * (1 - t));
+      var dot = entry.domDots[i];
+      dot.style.transform = 'translate3d(' + x.toFixed(1) + 'px, ' + y.toFixed(1) + 'px, 0) scale(' + scale.toFixed(2) + ')';
+      dot.style.opacity = fade.toFixed(3);
+    }
+  }
 
   function clamp01(value) {
     return value < 0 ? 0 : value > 1 ? 1 : value;
@@ -310,6 +410,68 @@
 
     root.add(marker);
 
+    /* ---- M4-2: low-poly light beam while the chest is openable ---- */
+    var beam = new THREE.Group();
+    beam.name = 'TreasureChestBeam:' + definition.id;
+    beam.visible = false;
+
+    var beamOuterMat = rememberMat(new THREE.MeshBasicMaterial({
+      color: PALETTE.beam,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      side: THREE.DoubleSide
+    }));
+    var beamOuterGeom = rememberGeom(new THREE.CylinderGeometry(0.22, 0.52, 10.2, 12, 1, true));
+    var beamOuter = new THREE.Mesh(beamOuterGeom, beamOuterMat);
+    beamOuter.name = 'TreasureChestBeamOuter:' + definition.id;
+    beamOuter.position.y = 0.72 + 10.2 / 2;
+    beam.add(beamOuter);
+
+    var beamCoreMat = rememberMat(new THREE.MeshBasicMaterial({
+      color: PALETTE.beamCore,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending
+    }));
+    var beamCoreGeom = rememberGeom(new THREE.CylinderGeometry(0.08, 0.22, 9.2, 10, 1, true));
+    var beamCore = new THREE.Mesh(beamCoreGeom, beamCoreMat);
+    beamCore.name = 'TreasureChestBeamCore:' + definition.id;
+    beamCore.position.y = 0.92 + 9.2 / 2;
+    beam.add(beamCore);
+    root.add(beam);
+
+    /* ---- M4-2: a small, reusable gold particle burst for the opening moment ---- */
+    var burstMat = rememberMat(new THREE.MeshBasicMaterial({
+      color: PALETTE.burst,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending
+    }));
+    var burstGeom = rememberGeom(new THREE.OctahedronGeometry(0.105, 0));
+    var burst = new THREE.Group();
+    burst.name = 'TreasureOpenBurst:' + definition.id;
+    burst.visible = false;
+    var burstParticles = [];
+    for (var bpi = 0; bpi < TREASURE_CONFIG.burstParticleCount; bpi++) {
+      var burstParticle = new THREE.Mesh(burstGeom, burstMat);
+      burstParticle.name = 'TreasureOpenParticle:' + definition.id + ':' + bpi;
+      burstParticle.visible = false;
+      burstParticle.userData.layout = {
+        angle: (bpi / TREASURE_CONFIG.burstParticleCount) * Math.PI * 2 + phase + (bpi % 3) * 0.19,
+        radius: 1.05 + (bpi % 5) * 0.24,
+        lift: 2.0 + (bpi % 4) * 0.36,
+        size: 0.82 + (bpi % 3) * 0.2,
+        spin: (bpi % 2 ? -1 : 1) * (1.1 + (bpi % 4) * 0.3)
+      };
+      burst.add(burstParticle);
+      burstParticles.push(burstParticle);
+    }
+    root.add(burst);
+
     root.userData = {
       kind: 'treasureChest',
       id: definition.id,
@@ -358,6 +520,20 @@
       beaconMat: beaconMat,
       halo: halo,
       haloMat: haloMat,
+      beam: beam,
+      beamOuter: beamOuter,
+      beamCore: beamCore,
+      beamOuterMat: beamOuterMat,
+      beamCoreMat: beamCoreMat,
+      burst: burst,
+      burstParticles: burstParticles,
+      burstMat: burstMat,
+      screenVector: new THREE.Vector3(),
+      camera: null,
+      domBurst: null,
+      domDots: null,
+      domBurstVisible: false,
+      domOrigin: null,
       woodMat: woodMat,
       lidMat: lidMat,
       trimMat: trimMat,
@@ -373,12 +549,74 @@
       revealTarget: 0,
       markAmount: 0,
       markTarget: 0,
+      beamAmount: 0,
+      beamTarget: 0,
+      burstActive: false,
+      burstElapsed: 0,
       lidProgress: 0,
       distance: Infinity,
       appliedOpacity: 0,
       openedAt: null
     };
     return entry;
+  }
+
+  function startOpenBurst(entry) {
+    if (!entry || !entry.burst) return;
+    entry.burstActive = true;
+    entry.burstElapsed = 0;
+    entry.burst.visible = true;
+    entry.burstMat.opacity = 1;
+    entry.domBurstVisible = false;
+    if (entry.domBurst) entry.domBurst.hidden = true;
+    for (var i = 0; i < entry.burstParticles.length; i++) {
+      var particle = entry.burstParticles[i];
+      particle.visible = true;
+      particle.position.set(0, 0.94, 0);
+      particle.scale.setScalar(particle.userData.layout.size);
+    }
+  }
+
+  function stopOpenBurst(entry) {
+    if (!entry) return;
+    entry.burstActive = false;
+    entry.burstElapsed = 0;
+    if (entry.burstMat) entry.burstMat.opacity = 0;
+    if (entry.burst) entry.burst.visible = false;
+    if (entry.burstParticles) {
+      for (var i = 0; i < entry.burstParticles.length; i++) entry.burstParticles[i].visible = false;
+    }
+    entry.domBurstVisible = false;
+    if (entry.domBurst) entry.domBurst.hidden = true;
+    if (entry.domDots) {
+      for (var di = 0; di < entry.domDots.length; di++) entry.domDots[di].style.opacity = '0';
+    }
+  }
+
+  function updateOpenBurst(entry, deltaSeconds) {
+    if (!entry.burstActive) return;
+    entry.burstElapsed += deltaSeconds;
+    if (entry.burstElapsed >= TREASURE_CONFIG.burstDuration) {
+      stopOpenBurst(entry);
+      return;
+    }
+    var t = clamp01(entry.burstElapsed / TREASURE_CONFIG.burstDuration);
+    var ease = 1 - Math.pow(1 - t, 2);
+    entry.burstMat.opacity = Math.pow(1 - t, 1.35);
+    for (var i = 0; i < entry.burstParticles.length; i++) {
+      var particle = entry.burstParticles[i];
+      var layout = particle.userData.layout;
+      var radius = 0.16 + layout.radius * ease;
+      particle.position.set(
+        Math.cos(layout.angle) * radius,
+        0.94 + layout.lift * ease - 0.75 * t * t,
+        Math.sin(layout.angle) * radius
+      );
+      particle.scale.setScalar(layout.size * (0.55 + 0.45 * (1 - t)));
+      particle.rotation.x = layout.spin * t * 2.2;
+      particle.rotation.y = layout.angle + layout.spin * t * 1.7;
+    }
+    updateDomBurst(entry, t);
   }
 
   function applyChestAppearance(entry, elapsedSeconds) {
@@ -454,6 +692,17 @@
       entry.halo.rotation.z = elapsedSeconds * 0.65 + entry.phase;
       var beaconScale = 0.9 + 0.12 * Math.sin(elapsedSeconds * 2.6 + entry.phase);
       entry.beacon.scale.setScalar(beaconScale);
+    }
+
+    var beamVisibility = clamp01(entry.beamAmount) * closed;
+    entry.beam.visible = beamVisibility > 0.004;
+    if (entry.beam.visible) {
+      var beamPulse = 0.86 + 0.14 * Math.sin(elapsedSeconds * 2.0 + entry.phase);
+      entry.beamOuterMat.opacity = TREASURE_CONFIG.beamOuterOpacity * beamVisibility * beamPulse;
+      entry.beamCoreMat.opacity = TREASURE_CONFIG.beamCoreOpacity * beamVisibility * (0.78 + 0.22 * beamPulse);
+    } else {
+      entry.beamOuterMat.opacity = 0;
+      entry.beamCoreMat.opacity = 0;
     }
   }
 
@@ -556,6 +805,11 @@
         faintHintVisible: entry.faintHint.visible,
         markerVisible: entry.marker.visible,
         glowVisible: entry.glowRing.visible,
+        beamVisible: entry.beam.visible,
+        beamAmount: round3(entry.beamAmount),
+        openBurstActive: entry.burstActive,
+        openBurstProgress: entry.burstActive ? round3(clamp01(entry.burstElapsed / TREASURE_CONFIG.burstDuration)) : 0,
+        screenBurstVisible: !!entry.domBurstVisible,
         opacity: entry.model.visible ? round3(entry.appliedOpacity) : 0,
         openedAt: entry.openedAt
       };
@@ -583,6 +837,7 @@
       if (entry.opened) {
         entry.revealTarget = 1;
         entry.markTarget = 0;
+        entry.beamTarget = 0;
       } else {
         var span = TREASURE_CONFIG.revealRadius - TREASURE_CONFIG.revealFullRadius;
         entry.revealTarget = clamp01((TREASURE_CONFIG.revealRadius - entry.distance) / span);
@@ -591,6 +846,7 @@
           markerAllowed = false;
         }
         entry.markTarget = markerAllowed ? 1 : 0;
+        entry.beamTarget = Math.max(entry.revealTarget, entry.markTarget);
       }
       entry.root.userData.unlocked = entry.unlocked;
       entry.root.userData.opened = entry.opened;
@@ -606,10 +862,14 @@
         var markStep = 1 - Math.exp(-TREASURE_CONFIG.markResponse * dt);
         entry.markAmount += (entry.markTarget - entry.markAmount) * markStep;
         if (Math.abs(entry.markTarget - entry.markAmount) < 0.0005) entry.markAmount = entry.markTarget;
+        var beamStep = 1 - Math.exp(-TREASURE_CONFIG.beamResponse * dt);
+        entry.beamAmount += (entry.beamTarget - entry.beamAmount) * beamStep;
+        if (Math.abs(entry.beamTarget - entry.beamAmount) < 0.0005) entry.beamAmount = entry.beamTarget;
         var lidStep = dt / TREASURE_CONFIG.lidOpenSeconds;
         if (entry.opened) entry.lidProgress = Math.min(1, entry.lidProgress + lidStep);
         else entry.lidProgress = Math.max(0, entry.lidProgress - lidStep);
       }
+      updateOpenBurst(entry, dt);
       applyChestAppearance(entry, elapsedSeconds);
     }
 
@@ -676,7 +936,7 @@
       }
     }
 
-    function openChest(id) {
+    function openChest(id, options) {
       if (disposed) return false;
       var entry = byId[id];
       if (!entry || entry.opened) return false;
@@ -684,7 +944,13 @@
       entry.openedAt = Date.now();
       entry.revealTarget = 1;
       entry.markTarget = 0;
+      entry.beamTarget = 0;
+      entry.beamAmount = 0;
+      entry.beam.visible = false;
+      entry.beamOuterMat.opacity = 0;
+      entry.beamCoreMat.opacity = 0;
       entry.root.userData.opened = true;
+      if (!options || options.restore !== true) startOpenBurst(entry);
       emit('opened', {
         type: 'opened',
         chest: snapshot(entry),
@@ -694,8 +960,8 @@
       return true;
     }
 
-    function markOpened(id) {
-      return openChest(id);
+    function markOpened(id, options) {
+      return openChest(id, options);
     }
 
     function getProgress() {
@@ -715,6 +981,8 @@
         entry.openedAt = null;
         entry.lidProgress = 0;
         entry.markAmount = 0;
+        entry.beamAmount = 0;
+        stopOpenBurst(entry);
         entry.root.userData.opened = false;
         entry.lidPivot.rotation.x = 0;
       }
@@ -722,6 +990,7 @@
         computeTargets(entries[rj]);
         entries[rj].reveal = entries[rj].revealTarget;
         entries[rj].markAmount = entries[rj].markTarget;
+        entries[rj].beamAmount = 0;
         applyChestAppearance(entries[rj], lastElapsed);
       }
       emit('reset', { type: 'reset', openedCount: 0, total: entries.length });
@@ -752,6 +1021,7 @@
           fragmentId: stage ? stage.fragmentId : 'fragment-' + definition.order,
           fragmentName: stage ? stage.fragmentName : '星图碎片'
         });
+        entry.camera = context.camera;
         byId[entry.id] = entry;
         entries.push(entry);
         group.add(entry.root);
@@ -799,7 +1069,10 @@
           var mats = new Set(entry.materials);
           geoms.forEach(function (g) { if (g && typeof g.dispose === 'function') g.dispose(); });
           mats.forEach(function (m) { if (m && typeof m.dispose === 'function') m.dispose(); });
+          if (entry.domBurst && entry.domBurst.parentNode) entry.domBurst.parentNode.removeChild(entry.domBurst);
         }
+        var fxStyle = global.document && global.document.getElementById(CHEST_FX_STYLE_ID);
+        if (fxStyle && fxStyle.parentNode) fxStyle.parentNode.removeChild(fxStyle);
         if (group.parent) group.parent.remove(group);
         entries.length = 0;
         Object.keys(byId).forEach(function (id) { delete byId[id]; });
