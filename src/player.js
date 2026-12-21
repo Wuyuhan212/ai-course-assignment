@@ -1,5 +1,5 @@
 /*
- * src/player.js — player actor + placeholder camera rig (M1-1 / M1-2).
+ * src/player.js — player actor + third-person camera rig (M1-1 / M1-2 / M1-3).
  *
  * Classic script (no import/export/fetch). src/main.js attaches it with a
  * same-origin script element and waits for it before booting. Exposes
@@ -11,17 +11,13 @@
  *   - W/A/S/D + arrow keys relative to the horizontal camera facing
  *   - delta-time movement, normalized diagonals, cleared keys on blur / tab hide
  *   - calling the collision resolver (M1-2) and driving the idle/walk animation
- *   - the direct elevated-back placeholder camera; drag to orbit, wheel to zoom (M1-3)
+ *   - the damped third-person camera with drag orbit, wheel zoom, building
+ *     occlusion pull-in and a height safety floor (M1-3)
  *   - frame-rate-independent smooth turning toward the movement direction (M1-1)
- * There is deliberately NO camera damping / obstacle avoidance here — that is
- * M1-3 and replaces the seam below.
- *
- * TODO(M1-3) createCameraRig(): replace with the damped, obstacle-aware camera.
- *            Keep rig.yaw / rig.pitch / rig.distance and update(delta, focus).
  *
  * Stable handles for later modules (attached on context by init()):
  *   context.player       player    { root, position, heading, moving, config, character, collision, getState() }
- *   context.playerCamera cameraRig { yaw, pitch, distance, update(delta, focus) }
+ *   context.playerCamera cameraRig { yaw, pitch, distance, update(delta, focus), getState() }
  *   context.playerInput  input     { isDown(code), getAxes(), clear() }
  *   context.playerCollision collision { isFree, resolveMove, setDebug, updateDebug, ... }
  * M0-2 gray-box data and src/scene.js are not modified or rebuilt here.
@@ -49,13 +45,20 @@
     initialYaw: -0.35,      // camera sits south-west of the player
     initialPitch: 0.58,     // ~33° above the horizon
     initialDistance: 24,
-    minPitch: 0.2,          // keep the placeholder camera above the ground plane
+    minPitch: 0.2,          // keep the orbit camera above the ground plane
     maxPitch: 1.2,
     minDistance: 12,
     maxDistance: 46,
     targetHeight: 1.7,      // look at chest/head height, not the feet
     dragSensitivity: 0.0045,
-    wheelZoomRate: 0.03     // distance units per wheel deltaY unit
+    wheelZoomRate: 0.03,    // distance units per wheel deltaY unit
+    followResponse: 10,     // 1/s, frame-rate-independent look-target damping
+    positionResponse: 14,   // 1/s, frame-rate-independent camera-position damping
+    cameraCollisionRadius: 0.3,
+    occlusionMargin: 0.04,
+    minimumHeight: 1.0,     // world-y safety floor above ground (0) and water (0.02)
+    lookLagRatio: 0.35,     // cap look-target lag to a fraction of the camera distance
+    minimumNearPlane: 0.05  // tight-occlusion near plane; normal view keeps the scene value
   });
 
   var LABEL_DISPLAY = Object.freeze({
@@ -159,11 +162,13 @@
     };
   }
 
-  /* -------------------------------------------------- placeholder camera rig */
+  /* ------------------------------------------------------- third-person camera */
 
-  // TODO(M1-3): placeholder only. Position is recomputed directly every frame:
-  // no damping, no obstacle raycast, no anti-clip. Pitch and distance are clamped.
-  function createCameraRig(THREE, camera, canvas, win) {
+  // Position and look target are exponentially damped (frame-rate independent).
+  // Buildings from the M0-2 layout are tested as 3D OBBs along the player→camera
+  // segment; if blocked, the camera pulls in. The user orbit distance itself is
+  // unchanged, so the camera eases back out when the obstruction clears.
+  function createCameraRig(THREE, camera, canvas, win, data) {
     var state = {
       yaw: CAMERA_CONFIG.initialYaw,
       pitch: CAMERA_CONFIG.initialPitch,
@@ -174,6 +179,32 @@
     var lastPointerX = 0;
     var lastPointerY = 0;
     var lookTarget = new THREE.Vector3();
+    var actualTarget = new THREE.Vector3();
+    var desiredCamera = new THREE.Vector3();
+    var safeCamera = new THREE.Vector3();
+    var smoothedCamera = new THREE.Vector3();
+    var initialized = false;
+    var baseNear = camera && isFinite(camera.near) ? camera.near : 0.5;
+
+    var cameraObstacles = [];
+    if (data && Array.isArray(data.buildings)) {
+      for (var bi = 0; bi < data.buildings.length; bi++) {
+        var building = data.buildings[bi];
+        if (!building || !isFinite(building.x) || !isFinite(building.z) ||
+            !isFinite(building.width) || !isFinite(building.depth) || !isFinite(building.height) ||
+            !(building.height > 0)) continue;
+        var rotation = building.rotationY || 0;
+        cameraObstacles.push({
+          x: building.x,
+          z: building.z,
+          hw: building.width / 2,
+          hd: building.depth / 2,
+          height: building.height,
+          cos: Math.cos(rotation),
+          sin: Math.sin(rotation)
+        });
+      }
+    }
 
     function orbitBy(deltaYaw, deltaPitch) {
       state.yaw = wrapAngle(state.yaw + deltaYaw);
@@ -245,17 +276,153 @@
     canvas.addEventListener('wheel', onWheel, { passive: false });
     win.addEventListener('blur', onWindowBlur);
 
-    /** Direct elevated-back follow of `focus` (a THREE.Vector3 at the player feet). */
+    /**
+     * Entry fraction (0..1) of the segment target→candidate into a building box
+     * expanded by the camera radius, or Infinity when there is no hit. The box
+     * is tested in the building's local XZ frame and includes its real height,
+     * so a high camera can see over a low roof while a wall still blocks it.
+     */
+    function segmentBoxEntry(from, to, obstacle) {
+      var pad = CAMERA_CONFIG.cameraCollisionRadius;
+      var fx = from.x - obstacle.x;
+      var fz = from.z - obstacle.z;
+      var tx = to.x - obstacle.x;
+      var tz = to.z - obstacle.z;
+      var ax = fx * obstacle.cos - fz * obstacle.sin;
+      var az = fx * obstacle.sin + fz * obstacle.cos;
+      var bx = tx * obstacle.cos - tz * obstacle.sin;
+      var bz = tx * obstacle.sin + tz * obstacle.cos;
+      var tMin = 0;
+      var tMax = 1;
+      var axes = [
+        [ax, bx, -obstacle.hw - pad, obstacle.hw + pad],
+        [from.y, to.y, -pad, obstacle.height + pad],
+        [az, bz, -obstacle.hd - pad, obstacle.hd + pad]
+      ];
+      for (var i = 0; i < axes.length; i++) {
+        var start = axes[i][0];
+        var end = axes[i][1];
+        var low = axes[i][2];
+        var high = axes[i][3];
+        var delta = end - start;
+        if (Math.abs(delta) < 1e-12) {
+          if (start < low || start > high) return Infinity;
+          continue;
+        }
+        var t1 = (low - start) / delta;
+        var t2 = (high - start) / delta;
+        if (t1 > t2) {
+          var swap = t1;
+          t1 = t2;
+          t2 = swap;
+        }
+        if (t1 > tMin) tMin = t1;
+        if (t2 < tMax) tMax = t2;
+        if (tMin > tMax) return Infinity;
+      }
+      return tMin;
+    }
+
+    /** Pull `candidate` toward `target` until the player→camera segment is clear. */
+    function constrainCameraPosition(target, candidate, out) {
+      var dx = candidate.x - target.x;
+      var dy = candidate.y - target.y;
+      var dz = candidate.z - target.z;
+      var length = Math.hypot(dx, dy, dz);
+      if (length < 1e-9) {
+        out.copy(target);
+      } else {
+        var bestT = Infinity;
+        for (var i = 0; i < cameraObstacles.length; i++) {
+          var hitT = segmentBoxEntry(target, candidate, cameraObstacles[i]);
+          if (hitT < bestT) bestT = hitT;
+        }
+        var allowed = length;
+        if (isFinite(bestT)) {
+          allowed = bestT * length - CAMERA_CONFIG.occlusionMargin;
+          if (allowed < 0) allowed = 0;
+        }
+        var ratio = allowed / length;
+        out.set(target.x + dx * ratio, target.y + dy * ratio, target.z + dz * ratio);
+      }
+      if (out.y < CAMERA_CONFIG.minimumHeight) out.y = CAMERA_CONFIG.minimumHeight;
+    }
+
+    function getState() {
+      var dx = camera.position.x - lookTarget.x;
+      var dy = camera.position.y - lookTarget.y;
+      var dz = camera.position.z - lookTarget.z;
+      return {
+        yaw: state.yaw,
+        pitch: state.pitch,
+        distance: state.distance,
+        effectiveDistance: Math.hypot(dx, dy, dz),
+        target: { x: lookTarget.x, y: lookTarget.y, z: lookTarget.z },
+        position: { x: camera.position.x, y: camera.position.y, z: camera.position.z }
+      };
+    }
+
+    /** Damped follow of `focus` (a THREE.Vector3 at the player's feet). */
     function update(deltaSeconds, focus) {
       if (disposed) return;
+      var dt = deltaSeconds > 0 ? deltaSeconds : 0;
+      actualTarget.set(focus.x, focus.y + CAMERA_CONFIG.targetHeight, focus.z);
+
       var horizontal = Math.cos(state.pitch) * state.distance;
-      var targetY = focus.y + CAMERA_CONFIG.targetHeight;
-      lookTarget.set(focus.x, targetY, focus.z);
-      camera.position.set(
-        focus.x + Math.sin(state.yaw) * horizontal,
-        targetY + Math.sin(state.pitch) * state.distance,
-        focus.z + Math.cos(state.yaw) * horizontal
+      desiredCamera.set(
+        actualTarget.x + Math.sin(state.yaw) * horizontal,
+        actualTarget.y + Math.sin(state.pitch) * state.distance,
+        actualTarget.z + Math.cos(state.yaw) * horizontal
       );
+
+      if (!initialized || dt <= 0) {
+        lookTarget.copy(actualTarget);
+        constrainCameraPosition(actualTarget, desiredCamera, smoothedCamera);
+        initialized = true;
+      } else {
+        var followAlpha = 1 - Math.exp(-CAMERA_CONFIG.followResponse * dt);
+        lookTarget.lerp(actualTarget, followAlpha);
+
+        constrainCameraPosition(actualTarget, desiredCamera, safeCamera);
+        var positionAlpha = 1 - Math.exp(-CAMERA_CONFIG.positionResponse * dt);
+        smoothedCamera.lerp(safeCamera, positionAlpha);
+
+        // Final clamp: the smoothed position may still lag behind a newly
+        // discovered wall; keep the player→camera segment clear every frame.
+        constrainCameraPosition(actualTarget, smoothedCamera, safeCamera);
+        smoothedCamera.copy(safeCamera);
+      }
+
+      // When a wall squeezes the orbit distance, a look target that is still
+      // catching up could leave the player behind the camera. Keep the lag
+      // proportional to the remaining camera distance, and only then bring
+      // the near plane closer so the character stays visible at tight range.
+      var cameraTargetDistance = smoothedCamera.distanceTo(actualTarget);
+      var lagX = lookTarget.x - actualTarget.x;
+      var lagY = lookTarget.y - actualTarget.y;
+      var lagZ = lookTarget.z - actualTarget.z;
+      var lagLength = Math.hypot(lagX, lagY, lagZ);
+      var maxLag = cameraTargetDistance * CAMERA_CONFIG.lookLagRatio;
+      if (lagLength > maxLag) {
+        if (maxLag <= 1e-6) {
+          lookTarget.copy(actualTarget);
+        } else {
+          var lagScale = maxLag / lagLength;
+          lookTarget.set(
+            actualTarget.x + lagX * lagScale,
+            actualTarget.y + lagY * lagScale,
+            actualTarget.z + lagZ * lagScale
+          );
+        }
+      }
+      var closeNear = Math.max(CAMERA_CONFIG.minimumNearPlane, cameraTargetDistance * 0.5);
+      var nextNear = Math.min(baseNear, closeNear);
+      if (Math.abs(camera.near - nextNear) > 1e-4) {
+        camera.near = nextNear;
+        camera.updateProjectionMatrix();
+      }
+
+      camera.position.copy(smoothedCamera);
       camera.lookAt(lookTarget);
     }
 
@@ -270,6 +437,10 @@
       canvas.removeEventListener('lostpointercapture', onLostPointerCapture);
       canvas.removeEventListener('wheel', onWheel);
       win.removeEventListener('blur', onWindowBlur);
+      if (camera && camera.near !== baseNear) {
+        camera.near = baseNear;
+        camera.updateProjectionMatrix();
+      }
     }
 
     return Object.freeze({
@@ -282,6 +453,7 @@
       zoomBy: zoomBy,
       cancelDrag: cancelDrag,
       update: update,
+      getState: getState,
       dispose: dispose
     });
   }
@@ -291,7 +463,7 @@
   /**
    * The M0-2 sprites (building/water/field/chest labels) are sized for the aerial
    * overview and render with depthTest:false. Seen from ~24 units away they would
-   * cover the player, so cap their on-screen height while the placeholder camera
+   * cover the player, so cap their on-screen height while the third-person camera
    * is active. Only `sprite.scale` is touched — never names, positions or data —
    * and restore() puts the authored overview scales back on dispose.
    */
@@ -575,7 +747,7 @@
     hint.setAttribute('role', 'note');
     hint.setAttribute('aria-label', '操作提示：W A S D 或方向键移动，鼠标拖动环绕，滚轮缩放，可勾选碰撞体调试显示');
     hint.innerHTML =
-      '<span class="campus-player-hint__stage">M1-2 碰撞与边界</span>' +
+      '<span class="campus-player-hint__stage">M1-3 平滑相机</span>' +
       '<span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> / <kbd>方向键</kbd> 移动</span>' +
       '<span class="campus-player-hint__sep" aria-hidden="true">·</span>' +
       '<span>鼠标拖动 环绕</span>' +
@@ -618,7 +790,7 @@
         try {
           input = createKeyboardInput(global, document);
           player = createPlayerActor(ctx.THREE, ctx.scene, ctx.scaffold ? ctx.scaffold.data : null);
-          rig = createCameraRig(ctx.THREE, ctx.camera, ctx.canvas, global);
+          rig = createCameraRig(ctx.THREE, ctx.camera, ctx.canvas, global, ctx.scaffold ? ctx.scaffold.data : null);
           adapter = createLabelAdapter(ctx.scaffold, ctx.camera, ctx.viewport);
           rig.update(0, player.root.position);
           adapter.update();
@@ -655,8 +827,8 @@
         hooks.eyebrow = eyebrow;
         hooks.previousEyebrow = eyebrow ? eyebrow.textContent : null;
         hooks.previousTitle = document.title;
-        document.title = '校园寻宝：星图谜踪 · M1-2 玩家碰撞与边界';
-        if (eyebrow) eyebrow.textContent = '✦ M1-2 · 玩家碰撞与边界';
+        document.title = '校园寻宝：星图谜踪 · M1-3 相机平滑跟随与防穿地';
+        if (eyebrow) eyebrow.textContent = '✦ M1-3 · 相机平滑跟随与防穿地';
       },
 
       update: function (deltaSeconds, elapsedSeconds, ctx) {
@@ -672,7 +844,7 @@
       resize: function (viewport, ctx) {
         if (!hooks.player) return;
         // scaffold.resize() puts the shared camera back into the overview pose;
-        // restore the placeholder follow pose immediately on resize / DPR change.
+        // restore the follow pose immediately on resize / DPR change.
         hooks.cameraRig.update(0, hooks.player.root.position);
         hooks.labelAdapter.update();
       },
