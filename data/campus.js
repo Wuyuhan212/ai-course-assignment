@@ -29,6 +29,7 @@
  *       最近一对宝箱间距实测 31.72（chest-2 / chest-4）。
  * M2-1：npcPaths 固定配置 5 名 NPC 的身份、外观、速度、停留与闭环路径；
  *       路径点全部落在广场或运动场的可行走区域，运行时只读取数据、不随机生成。
+ * M2-3：npcInteractions 固定配置交互半径与 5 名 NPC 的两级宝箱位置线索，chestId 对应既有 chests。
  */
 (function (root, data) {
   'use strict';
@@ -1738,6 +1739,102 @@
         "chest-4"
       ]
     }
+  },
+  "npcInteractions": {
+    "radius": 3.2,
+    "switchMargin": 0.35,
+    "dialogues": [
+      {
+        "npcId": "npc-guide",
+        "roleLabel": "西区活地图",
+        "chestId": "chest-4",
+        "direction": "东北",
+        "tiers": [
+          {
+            "tier": 1,
+            "label": "大致方向",
+            "text": "同学，第一次来西区？我天天在榕园广场带路，这一带的路熟得很。往东北方向走，到学生宿舍区那边去找找看，会有收获的。"
+          },
+          {
+            "tier": 2,
+            "label": "更具体的位置",
+            "text": "要说得再准一点？沿荔园路一直往北走，快到尽头时放慢脚步。宝箱就在荔园学生宿舍C栋的东北角外、校医院西侧的路边。"
+          }
+        ]
+      },
+      {
+        "npcId": "npc-librarian",
+        "roleLabel": "图书馆的守书人",
+        "chestId": "chest-1",
+        "direction": "西南",
+        "tiers": [
+          {
+            "tier": 1,
+            "label": "大致方向",
+            "text": "嘘，图书馆附近要轻声些。我每天在这一带整理书架，对广场周边的路熟得很。往西南方向走，到图书馆前广场边上找找看吧。"
+          },
+          {
+            "tier": 2,
+            "label": "更具体的位置",
+            "text": "从图书馆前广场的西南边出去，沿林荫路往南走一小段。宝箱就在广场西南角外的路边，离广场只有几步路。"
+          }
+        ]
+      },
+      {
+        "npcId": "npc-caretaker",
+        "roleLabel": "生活区的热心管家",
+        "chestId": "chest-5",
+        "direction": "西",
+        "tiers": [
+          {
+            "tier": 1,
+            "label": "大致方向",
+            "text": "刚下课吧？我是管生活区的，这条林荫路我天天都要走几遍。往西边的岁月湖餐厅那一带走走，宝箱的消息就在那边等着你。"
+          },
+          {
+            "tier": 2,
+            "label": "更具体的位置",
+            "text": "别在餐厅正门排队啦，绕到它的南墙外去。宝箱就在岁月湖餐厅南侧的林荫路边，离南墙不过几步远。饭点人多，动作可要快些。"
+          }
+        ]
+      },
+      {
+        "npcId": "npc-coach",
+        "roleLabel": "球场边的体育老师",
+        "chestId": "chest-3",
+        "direction": "西南",
+        "tiers": [
+          {
+            "tier": 1,
+            "label": "大致方向",
+            "text": "想找宝箱？先别急着跑，热身做足。从足球场往西南方向走，去体育馆那一带瞧瞧。"
+          },
+          {
+            "tier": 2,
+            "label": "更具体的位置",
+            "text": "不错，问对人了。绕到体育馆的南墙外，别只盯着正门看。宝箱就在南墙外不远的林荫路北侧路边。"
+          }
+        ]
+      },
+      {
+        "npcId": "npc-student",
+        "roleLabel": "东田径场的同学",
+        "chestId": "chest-2",
+        "direction": "北",
+        "tiers": [
+          {
+            "tier": 1,
+            "label": "大致方向",
+            "text": "你也是来找宝箱的吗？我刚从东田径场下课，正要去教学大楼那边。往北边走，到教学大楼一带留意一下路边吧。"
+          },
+          {
+            "tier": 2,
+            "label": "更具体的位置",
+            "text": "告诉你个更准的：从东田径场一直往北，走到校医院东南角外。宝箱就在逸仙大道的路边，正好在教学大楼西北段的外侧。这回够清楚了吧？"
+          }
+        ]
+      }
+    ]
   }
 });
 
@@ -1756,5 +1853,22 @@
   script.src = new URL('../src/npc.js', scriptEl.src).href;
   script.async = false;
   script.setAttribute('data-campus-npc-loader', 'm2-1');
+  (doc.head || doc.documentElement).appendChild(script);
+})(typeof window !== 'undefined' ? window : this);
+
+/*
+ * M2-3 桥接：index.html 同样不在改动文件内，这里再追加同源经典脚本 src/ui.js。
+ * ui.js 等 player / npc 模块就绪后通过 CampusGame.registerModule('npcInteraction', ...) 挂载。
+ */
+(function (global) {
+  'use strict';
+  var doc = global.document;
+  var scriptEl = doc && doc.currentScript;
+  if (!scriptEl || !scriptEl.src || !/\/data\/campus\.js(?:[?#]|$)/.test(scriptEl.src)) return;
+  if (doc.querySelector('script[data-campus-ui-loader]')) return;
+  var script = doc.createElement('script');
+  script.src = new URL('../src/ui.js', scriptEl.src).href;
+  script.async = false;
+  script.setAttribute('data-campus-ui-loader', 'm2-3');
   (doc.head || doc.documentElement).appendChild(script);
 })(typeof window !== 'undefined' ? window : this);
