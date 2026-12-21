@@ -1,6 +1,6 @@
 /*
  * src/ui.js — M2-3 NPC interaction prompt + two-tier chest-location dialogue UI,
- * plus M3-1 treasure prompt / minimal puzzle dialog glue (same file, additive).
+ * plus M3-1 treasure prompt and the M3-2 puzzle overlay / answer validation.
  *
  * Classic same-origin script (no imports, fetch, external assets or libraries).
  * Loaded by the small bridge at the end of data/campus.js because index.html and
@@ -22,14 +22,21 @@
  *   { count, interactionRadius, getHintLevel(id), getState(), resetHints(),
  *     update(deltaSeconds, elapsedSeconds), dispose() }
  *
- * M3-1 additions (only src/ui.js + src/treasure.js are in scope):
+ * M3-1 / M3-2 additions (only src/ui.js + src/treasure.js are in scope):
  *   - At the bottom of this file load data/puzzles.js + src/treasure.js as
  *     same-origin classic scripts, then mount the "treasureInteraction" module
  *     after the "treasure" module is running.
- *   - A treasure prompt ("按 E 调查") + a minimal, data-driven puzzle dialog
- *     (title, prompt, input, two progressive hints, feedback). The modal locks
- *     movement, is not closed by backdrop clicks, submits with Enter, closes
- *     with Esc; a correct answer calls context.treasures.openChest(id) once.
+ *   - A treasure prompt ("按 E 调查") + a data-driven HTML overlay puzzle modal:
+ *     title / prompt / text input (plus clickable option buttons for choice
+ *     puzzles) / two sequential hint buttons / submit button / inline feedback.
+ *     The modal locks movement, is not closed by backdrop clicks, is submitted
+ *     with Enter, closed with Esc or its buttons, and traps Tab within the card.
+ *   - Input is normalized (trim, collapse spaces, full-width -> half-width,
+ *     lower-case) and compared with both puzzle.acceptedAnswers and puzzle.answer.
+ *     Empty/whitespace input is rejected without touching progress. A wrong answer
+ *     shows puzzle.feedback.wrong and leaves progress untouched for retry.
+ *     A correct answer calls context.treasures.openChest(id) exactly once, closes
+ *     the modal immediately and shows a transient fragment/progress toast.
  *   - NPC prompt and treasure prompt are mutually exclusive: while an
  *     unopened chest is in range (or the puzzle modal is open), the NPC
  *     prompt yields so E never opens two things at once.
@@ -537,6 +544,11 @@
     '  font-weight: 600;',
     '  letter-spacing: 0.08em;',
     '}',
+    '.campus-puzzle__hint-buttons {',
+    '  display: flex;',
+    '  flex-wrap: wrap;',
+    '  gap: 7px;',
+    '}',
     '.campus-puzzle__hint-button {',
     '  padding: 5px 12px;',
     '  border: 1px solid rgba(143, 227, 194, 0.3);',
@@ -578,33 +590,31 @@
     '  font-size: 13.5px;',
     '  line-height: 1.8;',
     '}',
-    '.campus-puzzle__success {',
-    '  margin-top: 17px;',
-    '  padding: 17px 17px 16px;',
-    '  border: 1px solid rgba(247, 216, 139, 0.36);',
-    '  border-radius: 15px;',
-    '  background: linear-gradient(130deg, rgba(247, 216, 139, 0.11), rgba(143, 227, 194, 0.055));',
+    '.campus-puzzle__options {',
+    '  display: grid;',
+    '  grid-template-columns: repeat(2, minmax(0, 1fr));',
+    '  gap: 8px;',
+    '  margin-top: 12px;',
     '}',
-    '.campus-puzzle__success-kicker {',
-    '  margin: 0 0 6px;',
-    '  color: #f7d88b;',
-    '  font-size: 11px;',
-    '  font-weight: 700;',
-    '  letter-spacing: 0.14em;',
+    '.campus-puzzle__option {',
+    '  padding: 8px 12px;',
+    '  border: 1px solid rgba(143, 227, 194, 0.22);',
+    '  border-radius: 10px;',
+    '  background: rgba(3, 15, 20, 0.4);',
+    '  color: #d9ede8;',
+    '  font: inherit;',
+    '  font-size: 13.5px;',
+    '  line-height: 1.6;',
+    '  text-align: left;',
+    '  cursor: pointer;',
+    '  -webkit-appearance: none;',
+    '  appearance: none;',
     '}',
-    '.campus-puzzle__success-title {',
-    '  margin: 0 0 5px;',
-    '  color: #fff4d6;',
-    '  font-family: "STZhongsong", "Songti SC", "SimSun", Georgia, serif;',
-    '  font-size: 22px;',
-    '  letter-spacing: 0.05em;',
-    '}',
-    '.campus-puzzle__success-text {',
-    '  margin: 0;',
-    '  color: #e8f2ea;',
-    '  font-size: 14px;',
-    '  line-height: 1.9;',
-    '  white-space: pre-line;',
+    '.campus-puzzle__option:hover { border-color: rgba(143, 227, 194, 0.6); color: #f4fffb; }',
+    '.campus-puzzle__option[aria-pressed="true"] {',
+    '  border-color: rgba(247, 216, 139, 0.85);',
+    '  background: rgba(247, 216, 139, 0.13);',
+    '  color: #fff2cf;',
     '}',
     '.campus-puzzle__footer {',
     '  display: flex;',
@@ -650,28 +660,50 @@
     '  appearance: none;',
     '}',
     '.campus-puzzle__close:hover { border-color: rgba(247, 216, 139, 0.7); color: #fff2cf; }',
-    '.campus-puzzle__continue {',
-    '  width: 100%;',
-    '  margin-top: 12px;',
-    '  padding: 11px 18px;',
-    '  border: 1px solid rgba(247, 216, 139, 0.5);',
-    '  border-radius: 12px;',
-    '  background: rgba(247, 216, 139, 0.14);',
-    '  color: #fff2cf;',
-    '  font: inherit;',
-    '  font-size: 14px;',
-    '  font-weight: 600;',
-    '  letter-spacing: 0.04em;',
-    '  cursor: pointer;',
-    '  -webkit-appearance: none;',
-    '  appearance: none;',
+    '.campus-fragment-toast {',
+    '  position: absolute;',
+    '  top: 22px;',
+    '  left: 50%;',
+    '  z-index: 44;',
+    '  width: min(470px, calc(100vw - 28px));',
+    '  padding: 12px 18px 13px;',
+    '  border: 1px solid rgba(247, 216, 139, 0.48);',
+    '  border-radius: 16px;',
+    '  background: linear-gradient(155deg, rgba(19, 51, 50, 0.97), rgba(7, 24, 30, 0.985));',
+    '  box-shadow: 0 18px 60px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.08);',
+    '  color: #fff7e2;',
+    '  text-align: center;',
+    '  pointer-events: none;',
+    '  transform: translateX(-50%);',
     '}',
-    '.campus-puzzle__continue:hover { background: rgba(247, 216, 139, 0.23); border-color: rgba(247, 216, 139, 0.9); }',
+    '.campus-fragment-toast[hidden] { display: none !important; }',
+    '.campus-fragment-toast__kicker {',
+    '  margin: 0 0 2px;',
+    '  color: #f7d88b;',
+    '  font-size: 11px;',
+    '  font-weight: 700;',
+    '  letter-spacing: 0.16em;',
+    '}',
+    '.campus-fragment-toast__title {',
+    '  margin: 0;',
+    '  color: #fff4d6;',
+    '  font-family: "STZhongsong", "Songti SC", "SimSun", Georgia, serif;',
+    '  font-size: 21px;',
+    '  font-weight: 700;',
+    '  letter-spacing: 0.06em;',
+    '}',
+    '.campus-fragment-toast__text {',
+    '  margin: 4px 0 0;',
+    '  color: #d7e8e2;',
+    '  font-size: 13px;',
+    '  line-height: 1.7;',
+    '  white-space: pre-line;',
+    '}',
     '.campus-puzzle__x:focus-visible,',
     '.campus-puzzle__close:focus-visible,',
     '.campus-puzzle__submit:focus-visible,',
     '.campus-puzzle__hint-button:focus-visible,',
-    '.campus-puzzle__continue:focus-visible { outline: 2px solid #8fe3c2; outline-offset: 3px; }',
+    '.campus-puzzle__option:focus-visible { outline: 2px solid #8fe3c2; outline-offset: 3px; }',
     '@media (max-width: 560px) {',
     '  .campus-puzzle { padding: 10px; }',
     '  .campus-puzzle__card {',
@@ -688,6 +720,7 @@
     '  }',
     '  .campus-puzzle__answer-row { flex-direction: column; }',
     '  .campus-puzzle__submit { width: 100%; }',
+    '  .campus-puzzle__options { grid-template-columns: 1fr; }',
     '  .campus-puzzle__footer { align-items: flex-start; flex-direction: column; margin-top: 16px; }',
     '}',
     '@media (prefers-reduced-motion: reduce) {',
@@ -1202,29 +1235,37 @@
       '    </div>',
       '  </form>',
       '  <p id="campus-puzzle-format" class="campus-puzzle__format"></p>',
+      '  <div id="campus-puzzle-options" class="campus-puzzle__options" role="group" aria-label="选项" hidden></div>',
       '  <div id="campus-puzzle-feedback" class="campus-puzzle__feedback" role="status" aria-live="polite" hidden></div>',
       '  <div id="campus-puzzle-hints" class="campus-puzzle__hints">',
       '    <div class="campus-puzzle__hint-head">',
       '      <span class="campus-puzzle__hint-title">线索提示</span>',
-      '      <button type="button" id="campus-puzzle-hint-next" class="campus-puzzle__hint-button"></button>',
+      '      <div id="campus-puzzle-hint-buttons" class="campus-puzzle__hint-buttons" role="group" aria-label="两级提示"></div>',
       '    </div>',
       '    <ol id="campus-puzzle-hint-list" class="campus-puzzle__hint-list"></ol>',
-      '  </div>',
-      '  <div id="campus-puzzle-success" class="campus-puzzle__success" hidden>',
-      '    <p class="campus-puzzle__success-kicker">✦ 星图碎片到手</p>',
-      '    <h3 id="campus-puzzle-success-title" class="campus-puzzle__success-title"></h3>',
-      '    <p id="campus-puzzle-success-text" class="campus-puzzle__success-text"></p>',
       '  </div>',
       '  <div class="campus-puzzle__footer">',
       '    <span class="campus-puzzle__keys"><kbd>Enter</kbd> 提交 <span>·</span> <kbd>Esc</kbd> 关闭</span>',
       '    <button type="button" id="campus-puzzle-close" class="campus-puzzle__close" data-puzzle-close="button">先不解了</button>',
       '  </div>',
-      '  <button type="button" id="campus-puzzle-continue" class="campus-puzzle__continue" hidden>收下碎片 · 继续探索</button>',
       '</div>'
+    ].join('\n');
+
+    var toast = doc.createElement('div');
+    toast.id = 'campus-fragment-toast';
+    toast.className = 'campus-fragment-toast';
+    toast.hidden = true;
+    toast.setAttribute('role', 'status');
+    toast.setAttribute('aria-live', 'polite');
+    toast.innerHTML = [
+      '<p class="campus-fragment-toast__kicker">✦ 星图碎片到手</p>',
+      '<p id="campus-fragment-toast-title" class="campus-fragment-toast__title"></p>',
+      '<p id="campus-fragment-toast-text" class="campus-fragment-toast__text"></p>'
     ].join('\n');
 
     mount.appendChild(prompt);
     mount.appendChild(modal);
+    mount.appendChild(toast);
 
     var dom = {
       mount: mount,
@@ -1241,23 +1282,24 @@
       input: doc.getElementById('campus-puzzle-input'),
       submit: doc.getElementById('campus-puzzle-submit'),
       format: doc.getElementById('campus-puzzle-format'),
+      options: doc.getElementById('campus-puzzle-options'),
       feedback: doc.getElementById('campus-puzzle-feedback'),
       hints: doc.getElementById('campus-puzzle-hints'),
-      hintNext: doc.getElementById('campus-puzzle-hint-next'),
+      hintButtons: doc.getElementById('campus-puzzle-hint-buttons'),
       hintList: doc.getElementById('campus-puzzle-hint-list'),
-      success: doc.getElementById('campus-puzzle-success'),
-      successTitle: doc.getElementById('campus-puzzle-success-title'),
-      successText: doc.getElementById('campus-puzzle-success-text'),
       close: doc.getElementById('campus-puzzle-close'),
-      continueButton: doc.getElementById('campus-puzzle-continue'),
+      toast: toast,
+      toastTitle: doc.getElementById('campus-fragment-toast-title'),
+      toastText: doc.getElementById('campus-fragment-toast-text'),
       closeButtons: modal.querySelectorAll('[data-puzzle-close]')
     };
     if (!dom.promptText || !dom.card || !dom.title || !dom.location || !dom.meta || !dom.promptTextArea ||
-        !dom.form || !dom.input || !dom.submit || !dom.format || !dom.feedback || !dom.hints || !dom.hintNext ||
-        !dom.hintList || !dom.success || !dom.successTitle || !dom.successText || !dom.close ||
-        !dom.continueButton || dom.closeButtons.length === 0) {
+        !dom.form || !dom.input || !dom.submit || !dom.format || !dom.options || !dom.feedback || !dom.hints ||
+        !dom.hintButtons || !dom.hintList || !dom.close || !dom.toast || !dom.toastTitle || !dom.toastText ||
+        dom.closeButtons.length === 0) {
       if (prompt.parentNode) prompt.parentNode.removeChild(prompt);
       if (modal.parentNode) modal.parentNode.removeChild(modal);
+      if (toast.parentNode) toast.parentNode.removeChild(toast);
       if (style.parentNode) style.parentNode.removeChild(style);
       throw new Error('宝箱交互界面 DOM 创建不完整。');
     }
@@ -1308,7 +1350,9 @@
       hintsShown: 0,
       feedbackKind: '',
       inputLocked: false,
-      baseGetAxes: null
+      baseGetAxes: null,
+      toastTimer: 0,
+      lastReward: null
     };
 
     function hidePrompt() {
@@ -1367,35 +1411,116 @@
       dom.feedback.hidden = false;
     }
 
-    function updateHintButton() {
+    function hideToast() {
+      if (state.toastTimer) {
+        global.clearTimeout(state.toastTimer);
+        state.toastTimer = 0;
+      }
+      dom.toast.hidden = true;
+    }
+
+    function showToast(title, text) {
+      hideToast();
+      dom.toastTitle.textContent = title;
+      dom.toastText.textContent = text;
+      dom.toast.hidden = false;
+      state.toastTimer = global.setTimeout(function () {
+        state.toastTimer = 0;
+        if (!state.disposed) dom.toast.hidden = true;
+      }, 3200);
+    }
+
+    function updateHintButtons() {
       var hints = state.puzzle && Array.isArray(state.puzzle.hints) ? state.puzzle.hints : [];
-      if (!hints.length || state.hintsShown >= hints.length) {
-        dom.hintNext.disabled = true;
-        dom.hintNext.textContent = hints.length ? '提示已全部显示' : '暂无提示';
-      } else {
-        dom.hintNext.disabled = false;
-        dom.hintNext.textContent = '显示提示 ' + (state.hintsShown + 1) + ' / ' + hints.length;
+      var buttons = dom.hintButtons.querySelectorAll('button[data-hint-level]');
+      for (var i = 0; i < buttons.length; i++) {
+        var button = buttons[i];
+        var level = Number(button.getAttribute('data-hint-level'));
+        if (level < state.hintsShown) {
+          button.disabled = true;
+          button.textContent = '已显示 · 提示 ' + (level + 1);
+          button.setAttribute('aria-pressed', 'true');
+        } else if (level === state.hintsShown && level < hints.length) {
+          button.disabled = false;
+          button.textContent = '显示提示 ' + (level + 1);
+          button.setAttribute('aria-pressed', 'false');
+        } else {
+          button.disabled = true;
+          button.textContent = '提示 ' + (level + 1);
+          button.setAttribute('aria-pressed', 'false');
+        }
       }
     }
 
-    function revealNextHint() {
-      if (!state.modalOpen || state.solved || !state.puzzle) return;
+    function buildHintButtons() {
+      dom.hintButtons.textContent = '';
       var hints = Array.isArray(state.puzzle.hints) ? state.puzzle.hints : [];
-      if (state.hintsShown >= hints.length) return;
-      var hint = hints[state.hintsShown];
-      state.hintsShown += 1;
+      for (var i = 0; i < hints.length; i++) {
+        var button = doc.createElement('button');
+        button.type = 'button';
+        button.className = 'campus-puzzle__hint-button';
+        button.setAttribute('data-hint-level', String(i));
+        button.setAttribute('aria-pressed', 'false');
+        button.textContent = '提示 ' + (i + 1);
+        dom.hintButtons.appendChild(button);
+      }
+      updateHintButtons();
+    }
+
+    function revealHint(index) {
+      if (!state.modalOpen || state.solved || !state.puzzle) return false;
+      var hints = Array.isArray(state.puzzle.hints) ? state.puzzle.hints : [];
+      if (index !== state.hintsShown || index < 0 || index >= hints.length) return false;
+      var hint = hints[index];
       var item = doc.createElement('li');
       item.className = 'campus-puzzle__hint-item';
+      item.setAttribute('data-hint-level', String(index));
       var label = doc.createElement('span');
       label.className = 'campus-puzzle__hint-label';
-      label.textContent = '提示 ' + (hint.level || state.hintsShown) + ' · ' + (hint.label || '');
+      label.textContent = '提示 ' + (hint.level || index + 1) + ' · ' + (hint.label || '');
       var text = doc.createElement('p');
       text.className = 'campus-puzzle__hint-text';
       text.textContent = hint.text || '';
       item.appendChild(label);
       item.appendChild(text);
       dom.hintList.appendChild(item);
-      updateHintButton();
+      state.hintsShown = index + 1;
+      updateHintButtons();
+      return true;
+    }
+
+    function syncOptionSelection() {
+      var buttons = dom.options.querySelectorAll('button[data-option-key]');
+      var value = normalizePuzzleAnswer(dom.input.value);
+      for (var i = 0; i < buttons.length; i++) {
+        var button = buttons[i];
+        var key = button.getAttribute('data-option-key');
+        var text = button.getAttribute('data-option-text') || '';
+        var selected = !!value && (normalizePuzzleAnswer(key) === value || normalizePuzzleAnswer(text) === value);
+        button.setAttribute('aria-pressed', selected ? 'true' : 'false');
+      }
+    }
+
+    function buildOptions() {
+      dom.options.textContent = '';
+      var options = state.puzzle && Array.isArray(state.puzzle.options) ? state.puzzle.options : [];
+      if (!options.length) {
+        dom.options.hidden = true;
+        return;
+      }
+      for (var i = 0; i < options.length; i++) {
+        var option = options[i] || {};
+        var button = doc.createElement('button');
+        button.type = 'button';
+        button.className = 'campus-puzzle__option';
+        button.setAttribute('data-option-key', option.key || '');
+        button.setAttribute('data-option-text', option.text || '');
+        button.setAttribute('aria-pressed', 'false');
+        button.textContent = (option.key ? option.key + '. ' : '') + (option.text || '');
+        dom.options.appendChild(button);
+      }
+      dom.options.hidden = false;
+      syncOptionSelection();
     }
 
     function lockInput() {
@@ -1432,6 +1557,7 @@
       state.solved = false;
       state.hintsShown = 0;
       hidePrompt();
+      hideToast();
 
       dom.title.textContent = puzzle.title || '星图谜题';
       dom.location.textContent = chest.locationName || puzzle.locationName || '';
@@ -1446,15 +1572,12 @@
       dom.form.hidden = false;
       dom.hints.hidden = false;
       dom.hintList.textContent = '';
-      dom.hintNext.disabled = false;
-      dom.success.hidden = true;
-      dom.successTitle.textContent = '';
-      dom.successText.textContent = '';
-      dom.continueButton.hidden = true;
-      dom.continueButton.textContent = '收下碎片 · 继续探索';
+      dom.options.textContent = '';
+      dom.options.hidden = true;
       dom.close.hidden = false;
       setFeedback('', '');
-      updateHintButton();
+      buildOptions();
+      buildHintButtons();
       dom.modal.setAttribute('data-chest-id', chestId);
       dom.modal.setAttribute('data-puzzle-id', puzzle.id);
       dom.modal.removeAttribute('data-solved');
@@ -1480,8 +1603,9 @@
       dom.form.hidden = false;
       dom.hints.hidden = false;
       dom.hintList.textContent = '';
-      dom.success.hidden = true;
-      dom.continueButton.hidden = true;
+      dom.hintButtons.textContent = '';
+      dom.options.textContent = '';
+      dom.options.hidden = true;
       dom.close.hidden = false;
       dom.input.disabled = false;
       dom.submit.disabled = false;
@@ -1493,27 +1617,29 @@
       return true;
     }
 
-    function showSolved(puzzle, chestId) {
-      state.solved = true;
+    function fulfillChest(puzzle, chestId) {
+      var progress = treasures.getProgress();
+      var chest = treasures.getState(chestId);
       var stage = stageById[puzzle.storyStageId] || stageByChest[chestId] || null;
-      dom.input.disabled = true;
-      dom.submit.disabled = true;
-      dom.hintNext.disabled = true;
-      dom.form.hidden = true;
-      dom.hints.hidden = true;
-      dom.close.hidden = true;
-      setFeedback('', '');
-      dom.successTitle.textContent = stage && stage.fragmentName ? '星图碎片 · ' + stage.fragmentName : '答案正确';
+      var fragmentName = (chest && chest.fragmentName) || (stage && stage.fragmentName) || '星图碎片';
+      var fragmentId = (chest && chest.fragmentId) || (stage && stage.fragmentId) || '';
+      state.solved = true;
+      state.lastReward = {
+        chestId: chestId,
+        puzzleId: puzzle.id,
+        fragmentId: fragmentId,
+        fragmentName: fragmentName,
+        opened: progress.opened,
+        total: progress.total
+      };
       var lines = [];
       if (puzzle.feedback && puzzle.feedback.correct) lines.push(puzzle.feedback.correct);
-      if (stage && stage.title) lines.push(stage.title);
-      if (stage && stage.text) lines.push(stage.text);
-      dom.successText.textContent = lines.join('\n');
-      dom.success.hidden = false;
-      dom.continueButton.textContent = '收下碎片 · 继续探索';
-      dom.continueButton.hidden = false;
-      dom.modal.setAttribute('data-solved', 'true');
-      focusElement(dom.continueButton);
+      lines.push('已收集 ' + progress.opened + ' / ' + progress.total + ' 角星图');
+      // M3-2: success feedback is shown as a status toast outside the modal, and
+      // the puzzle overlay closes immediately. The toast is informational only
+      // (no persistent HUD / story card / Game Over here — those belong to M3-3).
+      closePuzzle();
+      showToast('星图碎片 · ' + fragmentName, lines.join('\n'));
     }
 
     function submitAnswer() {
@@ -1545,24 +1671,11 @@
       // exactly once per chest, so a repeated correct answer cannot award twice.
       var firstOpen = treasures.openChest(state.modalChestId);
       if (!firstOpen) {
-        state.solved = true;
-        dom.input.disabled = true;
-        dom.submit.disabled = true;
-        dom.hintNext.disabled = true;
-        dom.form.hidden = true;
-        dom.hints.hidden = true;
-        dom.close.hidden = true;
-        setFeedback('', '');
-        dom.successTitle.textContent = '宝箱已开启';
-        dom.successText.textContent = '这只宝箱的星图碎片已经领取过了，不会重复获得。';
-        dom.success.hidden = false;
-        dom.continueButton.textContent = '继续探索';
-        dom.continueButton.hidden = false;
-        dom.modal.setAttribute('data-solved', 'true');
-        focusElement(dom.continueButton);
+        closePuzzle();
+        showToast('宝箱已开启', '这只宝箱的星图碎片已经领取过了，不会重复获得。');
         return;
       }
-      showSolved(puzzle, state.modalChestId);
+      fulfillChest(puzzle, state.modalChestId);
     }
 
     function onPromptClick(event) {
@@ -1576,19 +1689,71 @@
       closePuzzle();
     }
 
-    function onContinueClick(event) {
-      if (event && typeof event.preventDefault === 'function') event.preventDefault();
-      closePuzzle();
-    }
-
     function onHintClick(event) {
       if (event && typeof event.preventDefault === 'function') event.preventDefault();
-      revealNextHint();
+      var target = event && event.target;
+      while (target && target !== dom.hintButtons &&
+             !(target.getAttribute && target.getAttribute('data-hint-level') !== null)) {
+        target = target.parentNode;
+      }
+      if (!target || target === dom.hintButtons || target.disabled) return;
+      revealHint(Number(target.getAttribute('data-hint-level')));
+    }
+
+    function onOptionClick(event) {
+      if (!state.modalOpen || state.solved) return;
+      var target = event && event.target;
+      while (target && target !== dom.options &&
+             !(target.getAttribute && target.getAttribute('data-option-key') !== null)) {
+        target = target.parentNode;
+      }
+      if (!target || target === dom.options) return;
+      var key = target.getAttribute('data-option-key');
+      if (!key) return;
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
+      dom.input.value = key;
+      syncOptionSelection();
+      setFeedback('', '');
+      focusElement(dom.input);
+      try { dom.input.select(); } catch (ignored) { /* select is optional */ }
+    }
+
+    function onInputChanged() {
+      if (!state.modalOpen) return;
+      syncOptionSelection();
     }
 
     function onSubmit(event) {
       if (event && typeof event.preventDefault === 'function') event.preventDefault();
       submitAnswer();
+    }
+
+    function getFocusableElements() {
+      var candidates = dom.modal.querySelectorAll('button, input, [href], select, textarea, [tabindex]:not([tabindex="-1"])');
+      var out = [];
+      for (var fi = 0; fi < candidates.length; fi++) {
+        var element = candidates[fi];
+        if (element.disabled || element.hidden) continue;
+        if (typeof element.closest === 'function' && element.closest('[hidden]')) continue;
+        out.push(element);
+      }
+      return out;
+    }
+
+    function keepFocusInModal(event) {
+      var focusable = getFocusableElements();
+      if (!focusable.length) return;
+      var active = doc.activeElement;
+      var index = focusable.indexOf(active);
+      if (!event.shiftKey) {
+        if (index === -1 || index === focusable.length - 1) {
+          if (event.cancelable) event.preventDefault();
+          focusElement(focusable[0]);
+        }
+      } else if (index <= 0) {
+        if (event.cancelable) event.preventDefault();
+        focusElement(focusable[focusable.length - 1]);
+      }
     }
 
     function onKeyDown(event) {
@@ -1603,6 +1768,11 @@
         return;
       }
       if (event.repeat) return;
+      if (event.key === 'Tab' || event.code === 'Tab') {
+        if (event.ctrlKey || event.metaKey || event.altKey) return;
+        keepFocusInModal(event);
+        return;
+      }
       if (event.code === 'Escape' || event.key === 'Escape') {
         if (event.cancelable) event.preventDefault();
         closePuzzle();
@@ -1618,8 +1788,9 @@
     global.addEventListener('keydown', onKeyDown);
     dom.prompt.addEventListener('click', onPromptClick);
     dom.form.addEventListener('submit', onSubmit);
-    dom.hintNext.addEventListener('click', onHintClick);
-    dom.continueButton.addEventListener('click', onContinueClick);
+    dom.hintButtons.addEventListener('click', onHintClick);
+    dom.options.addEventListener('click', onOptionClick);
+    dom.input.addEventListener('input', onInputChanged);
     var cbi;
     for (cbi = 0; cbi < dom.closeButtons.length; cbi++) dom.closeButtons[cbi].addEventListener('click', onCloseClick);
 
@@ -1627,6 +1798,7 @@
 
     function getState() {
       var hints = state.puzzle && Array.isArray(state.puzzle.hints) ? state.puzzle.hints : [];
+      var progress = treasures.getProgress();
       return {
         promptVisible: state.promptChestId !== null && !dom.prompt.hidden,
         promptChestId: state.promptChestId,
@@ -1638,10 +1810,15 @@
         solved: state.solved,
         hintsShown: state.hintsShown,
         hintCount: hints.length,
+        hintButtonCount: dom.hintButtons.querySelectorAll('button').length,
         inputValue: dom.input.value,
         feedbackKind: state.feedbackKind,
         feedbackText: dom.feedback.hidden ? null : dom.feedback.textContent,
-        inputLocked: state.inputLocked
+        inputLocked: state.inputLocked,
+        openedCount: progress.opened,
+        totalChests: progress.total,
+        lastReward: state.lastReward,
+        toastVisible: !dom.toast.hidden
       };
     }
 
@@ -1653,21 +1830,29 @@
         state.baseGetAxes = null;
         state.inputLocked = false;
       }
+      if (state.toastTimer) {
+        global.clearTimeout(state.toastTimer);
+        state.toastTimer = 0;
+      }
       if (typeof input.clear === 'function') input.clear();
       global.removeEventListener('keydown', onKeyDown);
       dom.prompt.removeEventListener('click', onPromptClick);
       dom.form.removeEventListener('submit', onSubmit);
-      dom.hintNext.removeEventListener('click', onHintClick);
-      dom.continueButton.removeEventListener('click', onContinueClick);
+      dom.hintButtons.removeEventListener('click', onHintClick);
+      dom.options.removeEventListener('click', onOptionClick);
+      dom.input.removeEventListener('input', onInputChanged);
       for (var di = 0; di < dom.closeButtons.length; di++) dom.closeButtons[di].removeEventListener('click', onCloseClick);
       state.modalOpen = false;
       state.modalChestId = null;
       state.puzzle = null;
       state.promptChestId = null;
+      state.lastReward = null;
       dom.prompt.hidden = true;
       dom.modal.hidden = true;
+      dom.toast.hidden = true;
       if (dom.prompt.parentNode) dom.prompt.parentNode.removeChild(dom.prompt);
       if (dom.modal.parentNode) dom.modal.parentNode.removeChild(dom.modal);
+      if (dom.toast.parentNode) dom.toast.parentNode.removeChild(dom.toast);
       if (dom.style.parentNode) dom.style.parentNode.removeChild(dom.style);
     }
 
