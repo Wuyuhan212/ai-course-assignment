@@ -31,7 +31,7 @@
     campusLand: 0x2a5140,
     road: 0x4a6165,
     plaza: 0x70766b,
-    water: 0x245d73,
+    water: 0x2f7fa8,
     trackOuter: 0x784c3d,
     trackInner: 0x355f4e,
     football: 0x396852,
@@ -177,7 +177,7 @@
     return area / 2;
   }
 
-  function makeXZShapeGeometry(THREE, points) {
+  function makeXZShapeGeometry(THREE, points, holes) {
     // Build a shape in the local XY plane with y = -worldZ, then rotate -90°
     // around X so local (x, y) maps to world (x, z) with an upward normal.
     var local = points.map(function (p) { return [p[0], -p[1]]; });
@@ -186,6 +186,18 @@
     shape.moveTo(local[0][0], local[0][1]);
     for (var i = 1; i < local.length; i++) shape.lineTo(local[i][0], local[i][1]);
     shape.closePath();
+    if (holes && holes.length) {
+      for (var h = 0; h < holes.length; h++) {
+        var holePoints = holes[h];
+        if (!holePoints || holePoints.length < 3) continue;
+        var hole = new THREE.Path();
+        var localHole = holePoints.map(function (p) { return [p[0], -p[1]]; });
+        hole.moveTo(localHole[0][0], localHole[0][1]);
+        for (var j = 1; j < localHole.length; j++) hole.lineTo(localHole[j][0], localHole[j][1]);
+        hole.closePath();
+        shape.holes.push(hole);
+      }
+    }
     var geometry = new THREE.ShapeGeometry(shape);
     geometry.rotateX(-Math.PI / 2);
     return geometry;
@@ -986,6 +998,1069 @@
     return material;
   }
 
+  // ---- M4-4: procedural low-poly outdoor surfaces (fields, roads, plazas, water) ----
+  // Every footprint, centreline, size and elevation of the original grey-box meshes is
+  // preserved; the upgrade is CanvasTexture maps plus decorative trim that stays inside
+  // the existing footprint. Collision data (data/campus.js) is never touched.
+  var M4_4_COLORS = {
+    trackBase: '#7a4a3b',
+    trackKerb: '#a79a8c',
+    infieldBase: '#396852',
+    pitchBase: '#3b6b54',
+    pitchLine: 'rgba(240, 244, 232, 0.92)',
+    roadCurb: '#6b716a',
+    roadCurbJoint: '#565c56',
+    roadBase: '#4a6165',
+    plazaBase: '#70766b',
+    plazaCurb: '#8a8f83',
+    waterBase: '#4fa3c7',
+    waterDeep: '#2f7fa8',
+    waterBed: '#356f8a',
+    waterBank: '#4a7f8a',
+    waterBankLip: '#78989c',
+    skirtTrack: 0x452a21,
+    skirtField: 0x334436,
+    skirtPlaza: 0x4e554c
+  };
+
+  // The water is deliberately recessed below the land plane; the land is cut
+  // around the existing lake footprints and the bank closes that cut visually.
+  var WATER_SURFACE_Y = -0.2;
+  var WATER_BED_Y = -0.222;
+  var WATER_BANK_TOP_Y = 0.006;
+  var WATER_BANK_RIM_INSET = 0.16;
+  var WATER_BANK_BOTTOM_INSET = 0.62;
+
+  // Ripple-only overlay textures: UVs scroll continuously while the shore
+  // gradient texture stays fixed, so the shoreline does not slide or shimmer.
+  // Layer 1 (main, 14m tile) scrolls at 0.12/0.075 UV per second; layer 2
+  // (finer, 1.7x repeat) scrolls the opposite way at a slower speed.
+  var WATER_RIPPLE_TILE_METERS = 14;
+  var WATER_RIPPLE_UV_SPEED_X = 0.12;
+  var WATER_RIPPLE_UV_SPEED_Z = 0.075;
+  var WATER_RIPPLE_UV_SPEED2_X = -0.065;
+  var WATER_RIPPLE_UV_SPEED2_Z = 0.045;
+  var WATER_RIPPLE_TILE2_SCALE = 1.7;
+
+  // The fence follows the complete closed shore loop of every lake. No road or
+  // plaza currently crosses a lake footprint (verified against data/campus.js),
+  // so there is no entrance gap; the fence stays inside the non-walkable water
+  // outline and never blocks a road, plaza, NPC or chest.
+  var WATER_FENCE_INSET = 0.08;
+  var WATER_FENCE_POST_SPACING = 2.2;
+
+  function mixNumber(a, b, t) { return a + (b - a) * t; }
+
+  function wrapWaterUV(value) {
+    value = value % 1;
+    return value < 0 ? value + 1 : value;
+  }
+
+  function boundsOfPoints(points) {
+    var bounds = { minX: Infinity, maxX: -Infinity, minZ: Infinity, maxZ: -Infinity };
+    for (var i = 0; i < points.length; i++) {
+      bounds.minX = Math.min(bounds.minX, points[i][0]);
+      bounds.maxX = Math.max(bounds.maxX, points[i][0]);
+      bounds.minZ = Math.min(bounds.minZ, points[i][1]);
+      bounds.maxZ = Math.max(bounds.maxZ, points[i][1]);
+    }
+    return bounds;
+  }
+
+  // UVs in the local, unrotated frame of an ellipse/rectangle so procedural lane
+  // lines and pitch markings stay aligned with the original geometry rotation.
+  function normalizeFieldShapeUVs(geometry, cx, cz, halfWidth, halfDepth, rotationY) {
+    var position = geometry.attributes.position;
+    var uv = geometry.attributes.uv;
+    if (!position || !uv) return;
+    var cos = Math.cos(rotationY || 0);
+    var sin = Math.sin(rotationY || 0);
+    var rangeX = Math.max(1e-6, halfWidth * 2);
+    var rangeZ = Math.max(1e-6, halfDepth * 2);
+    for (var i = 0; i < position.count; i++) {
+      var dx = position.getX(i) - cx;
+      var dz = position.getZ(i) - cz;
+      var lx = dx * cos - dz * sin;
+      var lz = dx * sin + dz * cos;
+      uv.setXY(i, lx / rangeX + 0.5, 0.5 - lz / rangeZ);
+    }
+    uv.needsUpdate = true;
+  }
+
+  // World-axis-aligned UVs used by the water painter (which maps world x/z to canvas).
+  function normalizeWorldShapeUVs(geometry, bounds) {
+    var position = geometry.attributes.position;
+    var uv = geometry.attributes.uv;
+    if (!position || !uv) return;
+    var rangeX = Math.max(1e-6, bounds.maxX - bounds.minX);
+    var rangeZ = Math.max(1e-6, bounds.maxZ - bounds.minZ);
+    for (var i = 0; i < position.count; i++) {
+      var x = position.getX(i);
+      var z = position.getZ(i);
+      uv.setXY(i, (x - bounds.minX) / rangeX, (bounds.maxZ - z) / rangeZ);
+    }
+    uv.needsUpdate = true;
+  }
+
+  function waterFootprintPoints(water) {
+    if (water.shape === 'polygon') return water.polygon;
+    return ellipsePoints(water.x, water.z, water.rx, water.rz, water.rotationY || 0, 56);
+  }
+
+  // Inset a closed outline toward its interior. Used by the decorative bank and
+  // shore fence, both of which remain inside the original water footprint.
+  function insetPolygonPoints(points, inset) {
+    if (!(inset > 0)) return points.map(function (p) { return [p[0], p[1]]; });
+    var ccw = signedArea(points) > 0;
+    var out = [];
+    var n = points.length;
+    for (var i = 0; i < n; i++) {
+      var prev = points[(i - 1 + n) % n];
+      var cur = points[i];
+      var next = points[(i + 1) % n];
+      var e1x = cur[0] - prev[0];
+      var e1z = cur[1] - prev[1];
+      var e2x = next[0] - cur[0];
+      var e2z = next[1] - cur[1];
+      var l1 = Math.hypot(e1x, e1z) || 1;
+      var l2 = Math.hypot(e2x, e2z) || 1;
+      var n1x = ccw ? -e1z / l1 : e1z / l1;
+      var n1z = ccw ? e1x / l1 : -e1x / l1;
+      var n2x = ccw ? -e2z / l2 : e2z / l2;
+      var n2z = ccw ? e2x / l2 : -e2x / l2;
+      var mx = n1x + n2x;
+      var mz = n1z + n2z;
+      var ml = Math.hypot(mx, mz);
+      if (ml < 1e-6) { mx = n1x; mz = n1z; ml = 1; }
+      mx /= ml;
+      mz /= ml;
+      var dot = n1x * mx + n1z * mz;
+      if (dot < 0.25) dot = 0.25;
+      var scale = inset / dot;
+      out.push([cur[0] + mx * scale, cur[1] + mz * scale]);
+    }
+    return out;
+  }
+
+  function setWorldTiledShapeUVs(geometry, tileMeters) {
+    var position = geometry.attributes.position;
+    var uv = geometry.attributes.uv;
+    if (!position || !uv) return;
+    var tile = Math.max(0.5, tileMeters || 14);
+    for (var i = 0; i < position.count; i++) {
+      uv.setXY(i, position.getX(i) / tile, position.getZ(i) / tile);
+    }
+    uv.needsUpdate = true;
+  }
+
+  function makeWaterBankRimGeometry(THREE, outerPoints, rimPoints, topY, lipBottomY) {
+    var positions = [];
+    var indices = [];
+    function addQuad(a, b, c, d) {
+      var base = positions.length / 3;
+      positions.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2], d[0], d[1], d[2]);
+      indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+    }
+    for (var i = 0; i < outerPoints.length; i++) {
+      var j = (i + 1) % outerPoints.length;
+      var p = outerPoints[i];
+      var q = outerPoints[j];
+      var rp = rimPoints[i];
+      var rq = rimPoints[j];
+      // Flat bank lip inside the water outline.
+      addQuad([p[0], topY, p[1]], [rp[0], topY, rp[1]], [rq[0], topY, rq[1]], [q[0], topY, q[1]]);
+      // Short outer face closes the top of the land cut.
+      addQuad([p[0], topY, p[1]], [q[0], topY, q[1]], [q[0], lipBottomY, q[1]], [p[0], lipBottomY, p[1]]);
+    }
+    var geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geometry.setIndex(indices);
+    geometry.computeVertexNormals();
+    return geometry;
+  }
+
+  function makeWaterBankSlopeGeometry(THREE, rimPoints, bottomPoints, topY, bottomY) {
+    var positions = [];
+    var indices = [];
+    function addQuad(a, b, c, d) {
+      var base = positions.length / 3;
+      positions.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2], d[0], d[1], d[2]);
+      indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+    }
+    for (var i = 0; i < rimPoints.length; i++) {
+      var j = (i + 1) % rimPoints.length;
+      var rp = rimPoints[i];
+      var rq = rimPoints[j];
+      var bp = bottomPoints[i];
+      var bq = bottomPoints[j];
+      addQuad([rp[0], topY, rp[1]], [bp[0], bottomY, bp[1]], [bq[0], bottomY, bq[1]], [rq[0], topY, rq[1]]);
+    }
+    var geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geometry.setIndex(indices);
+    geometry.computeVertexNormals();
+    return geometry;
+  }
+
+  // Thin vertical skirts are drawn from y=0 up to just under the existing slab
+  // surface (never above it, never outside the footprint) so flat fields/plazas
+  // read as thin slabs without raising anything the player can clip into.
+  function makeEllipseSkirtGeometry(THREE, cx, cz, rx, rz, rotationY, segments, yTop) {
+    var pts = ellipsePoints(cx, cz, rx, rz, rotationY || 0, segments);
+    var positions = [];
+    var uvs = [];
+    var indices = [];
+    var i;
+    for (i = 0; i <= segments; i++) {
+      var p = pts[i % segments];
+      positions.push(p[0], 0, p[1]);
+      positions.push(p[0], yTop, p[1]);
+      uvs.push(i / segments, 0, i / segments, 1);
+    }
+    for (i = 0; i < segments; i++) {
+      var a = i * 2, b = a + 1, c = a + 2, d = a + 3;
+      indices.push(a, b, c, b, d, c);
+    }
+    var geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    geometry.setIndex(indices);
+    geometry.computeVertexNormals();
+    return geometry;
+  }
+
+  function makeRectSkirtGeometry(THREE, cx, cz, width, depth, rotationY, yTop) {
+    var corners = rectPoints(cx, cz, width, depth, rotationY || 0);
+    var positions = [];
+    var uvs = [];
+    var indices = [];
+    for (var i = 0; i < corners.length; i++) {
+      var p0 = corners[i];
+      var p1 = corners[(i + 1) % corners.length];
+      var base = positions.length / 3;
+      positions.push(p0[0], 0, p0[1], p0[0], yTop, p0[1], p1[0], 0, p1[1], p1[0], yTop, p1[1]);
+      uvs.push(0, 0, 0, 1, 1, 0, 1, 1);
+      indices.push(base, base + 1, base + 2, base + 1, base + 3, base + 2);
+    }
+    var geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    geometry.setIndex(indices);
+    geometry.computeVertexNormals();
+    return geometry;
+  }
+
+  function paintTrackTexture(ctx, W, H) {
+    var cx = W / 2, cy = H / 2;
+    var innerX = 0.71, innerZ = 0.66, lanes = 6;
+    fillRect(ctx, 0, 0, W, H, M4_4_COLORS.trackBase);
+    var j;
+    for (j = 0; j < lanes; j++) {
+      var f0 = j / lanes, f1 = (j + 1) / lanes;
+      var rx0 = (W / 2) * mixNumber(innerX, 1, f0), rz0 = (H / 2) * mixNumber(innerZ, 1, f0);
+      var rx1 = (W / 2) * mixNumber(innerX, 1, f1), rz1 = (H / 2) * mixNumber(innerZ, 1, f1);
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, rx1, rz1, 0, 0, Math.PI * 2, false);
+      ctx.ellipse(cx, cy, rx0, rz0, 0, 0, Math.PI * 2, true);
+      ctx.fillStyle = j % 2 === 0 ? 'rgba(255, 214, 190, 0.055)' : 'rgba(30, 12, 8, 0.07)';
+      ctx.fill('evenodd');
+    }
+    var rng = makeRngFromText('track-grain');
+    for (var n = 0; n < 1200; n++) {
+      fillRect(ctx, rng() * W, rng() * H, 1 + rng() * 1.6, 1 + rng() * 1.6,
+        rng() < 0.5 ? 'rgba(20, 10, 8, 0.06)' : 'rgba(255, 225, 205, 0.045)');
+    }
+    // Outer kerb band (inside the footprint) plus white lane separators.
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, W / 2, H / 2, 0, 0, Math.PI * 2, false);
+    ctx.ellipse(cx, cy, (W / 2) * 0.962, (H / 2) * 0.962, 0, 0, Math.PI * 2, true);
+    ctx.fillStyle = M4_4_COLORS.trackKerb;
+    ctx.fill('evenodd');
+    var lineW = Math.max(2, W * 0.0055);
+    for (j = 1; j < lanes; j++) {
+      var f = j / lanes;
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, (W / 2) * mixNumber(innerX, 1, f), (H / 2) * mixNumber(innerZ, 1, f), 0, 0, Math.PI * 2, false);
+      ctx.strokeStyle = 'rgba(246, 246, 236, 0.82)';
+      ctx.lineWidth = lineW;
+      ctx.stroke();
+    }
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, (W / 2) * innerX, (H / 2) * innerZ, 0, 0, Math.PI * 2, false);
+    ctx.strokeStyle = 'rgba(246, 246, 236, 0.78)';
+    ctx.lineWidth = lineW;
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, (W / 2) * 0.962, (H / 2) * 0.962, 0, 0, Math.PI * 2, false);
+    ctx.strokeStyle = 'rgba(60, 40, 30, 0.35)';
+    ctx.lineWidth = Math.max(1.5, lineW * 0.6);
+    ctx.stroke();
+  }
+
+  function paintInfieldTexture(ctx, W, H) {
+    fillRect(ctx, 0, 0, W, H, M4_4_COLORS.infieldBase);
+    var i;
+    for (i = 0; i < 8; i++) {
+      fillRect(ctx, (W * i) / 8, 0, W / 8, H, i % 2 === 0 ? 'rgba(255, 255, 255, 0.045)' : 'rgba(0, 0, 0, 0.05)');
+    }
+    var rng = makeRngFromText('infield-grass');
+    for (i = 0; i < 900; i++) {
+      fillRect(ctx, rng() * W, rng() * H, 1 + rng() * 2, 1 + rng() * 2,
+        rng() < 0.5 ? 'rgba(255, 255, 255, 0.04)' : 'rgba(10, 30, 20, 0.07)');
+    }
+    ctx.beginPath();
+    ctx.ellipse(W / 2, H / 2, W / 2, H / 2, 0, 0, Math.PI * 2, false);
+    ctx.ellipse(W / 2, H / 2, (W / 2) * 0.955, (H / 2) * 0.955, 0, 0, Math.PI * 2, true);
+    ctx.fillStyle = 'rgba(18, 42, 30, 0.32)';
+    ctx.fill('evenodd');
+    ctx.beginPath();
+    ctx.ellipse(W / 2, H / 2, (W / 2) * 0.955, (H / 2) * 0.955, 0, 0, Math.PI * 2, false);
+    ctx.strokeStyle = 'rgba(230, 238, 220, 0.25)';
+    ctx.lineWidth = Math.max(1.5, W * 0.004);
+    ctx.stroke();
+  }
+
+  function paintFootballTexture(ctx, W, H, widthMeters, depthMeters) {
+    var pxX = W / widthMeters;
+    var pxZ = H / depthMeters;
+    function X(x) { return (x + widthMeters / 2) * pxX; }
+    function Z(z) { return (z + depthMeters / 2) * pxZ; }
+    fillRect(ctx, 0, 0, W, H, M4_4_COLORS.pitchBase);
+    var i;
+    var stripes = 10;
+    for (i = 0; i < stripes; i++) {
+      fillRect(ctx, (W * i) / stripes, 0, W / stripes, H,
+        i % 2 === 0 ? 'rgba(255, 255, 255, 0.045)' : 'rgba(0, 0, 0, 0.055)');
+    }
+    var rng = makeRngFromText('football-grass');
+    for (i = 0; i < 700; i++) {
+      fillRect(ctx, rng() * W, rng() * H, 1 + rng() * 2, 1 + rng() * 2,
+        rng() < 0.5 ? 'rgba(255, 255, 255, 0.05)' : 'rgba(10, 30, 20, 0.08)');
+    }
+    ctx.strokeStyle = M4_4_COLORS.pitchLine;
+    ctx.fillStyle = M4_4_COLORS.pitchLine;
+    ctx.lineWidth = Math.max(2.5, W * 0.006);
+    var inset = 0.28;
+    // Boundary, halfway line, centre circle/spot and both penalty/goal boxes.
+    ctx.strokeRect(X(-widthMeters / 2 + inset), Z(-depthMeters / 2 + inset),
+      (widthMeters - inset * 2) * pxX, (depthMeters - inset * 2) * pxZ);
+    ctx.beginPath();
+    ctx.moveTo(X(0), Z(-depthMeters / 2 + inset));
+    ctx.lineTo(X(0), Z(depthMeters / 2 - inset));
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.ellipse(X(0), Z(0), 1.9 * pxX, 1.9 * pxZ, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(X(0), Z(0), Math.max(1.6, 0.16 * pxX), 0, Math.PI * 2);
+    ctx.fill();
+    var ends = [-1, 1];
+    for (i = 0; i < ends.length; i++) {
+      var sign = ends[i];
+      var lineX = sign * (widthMeters / 2 - inset);
+      var boxDepth = 3.2;
+      var boxHalfWidth = 4.2;
+      var boxIn = sign * (widthMeters / 2 - inset - boxDepth);
+      ctx.strokeRect(Math.min(X(lineX), X(boxIn)), Z(-boxHalfWidth),
+        Math.abs(X(boxIn) - X(lineX)), boxHalfWidth * 2 * pxZ);
+      var goalDepth = 1.1;
+      var goalHalfWidth = 2.2;
+      var goalIn = sign * (widthMeters / 2 - inset - goalDepth);
+      ctx.strokeRect(Math.min(X(lineX), X(goalIn)), Z(-goalHalfWidth),
+        Math.abs(X(goalIn) - X(lineX)), goalHalfWidth * 2 * pxZ);
+      ctx.beginPath();
+      ctx.arc(X(sign * (widthMeters / 2 - 2.4)), Z(0), Math.max(1.5, 0.14 * pxX), 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  function paintRoadTexture(ctx, W, H) {
+    // Full-width pavement only: raised curb meshes now define the edges, so no
+    // longitudinal line is painted into the ribbon (it would otherwise run
+    // straight across junction mouths).
+    fillRect(ctx, 0, 0, W, H, M4_4_COLORS.roadBase);
+    var rng = makeRngFromText('road-pavement');
+    for (var i = 0; i < 520; i++) {
+      fillRect(ctx, rng() * W, rng() * H, 1 + rng() * 2, 1 + rng() * 2,
+        rng() < 0.5 ? 'rgba(255, 255, 255, 0.05)' : 'rgba(15, 24, 26, 0.10)');
+    }
+    // Transverse expansion joints (they end at the road edge and never span a junction).
+    fillRect(ctx, 0, 0, W, Math.max(1, H * 0.006), 'rgba(22, 32, 34, 0.24)');
+    fillRect(ctx, 0, H * 0.5, W, Math.max(1, H * 0.006), 'rgba(22, 32, 34, 0.24)');
+  }
+
+  function paintPlazaTexture(ctx, W, H) {
+    var cx = W / 2, cy = H / 2, R = Math.min(W, H) / 2;
+    fillRect(ctx, 0, 0, W, H, M4_4_COLORS.plazaBase);
+    var gradient = ctx.createRadialGradient(cx, cy, 0, cx, cy, R);
+    gradient.addColorStop(0, 'rgba(255, 255, 255, 0.10)');
+    gradient.addColorStop(0.7, 'rgba(255, 255, 255, 0.02)');
+    gradient.addColorStop(1, 'rgba(0, 0, 0, 0.14)');
+    ctx.fillStyle = gradient;
+    ctx.fillRect(0, 0, W, H);
+    // Radial paving joints from the centre medallion to the kerb.
+    var k;
+    ctx.strokeStyle = 'rgba(38, 44, 38, 0.28)';
+    ctx.lineWidth = Math.max(1, W * 0.0035);
+    for (k = 0; k < 16; k++) {
+      var a = (k / 16) * Math.PI * 2;
+      ctx.beginPath();
+      ctx.moveTo(cx + Math.cos(a) * R * 0.18, cy + Math.sin(a) * R * 0.18);
+      ctx.lineTo(cx + Math.cos(a) * R * 0.9, cy + Math.sin(a) * R * 0.9);
+      ctx.stroke();
+    }
+    // Concentric paving rings.
+    var rings = [0.18, 0.42, 0.66, 0.9];
+    for (k = 0; k < rings.length; k++) {
+      ctx.beginPath();
+      ctx.arc(cx, cy, R * rings[k], 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(32, 38, 32, 0.38)';
+      ctx.lineWidth = Math.max(1.5, W * 0.005);
+      ctx.stroke();
+    }
+    // Outer kerb band (inside the original circle).
+    ctx.beginPath();
+    ctx.arc(cx, cy, R, 0, Math.PI * 2);
+    ctx.arc(cx, cy, R * 0.9, 0, Math.PI * 2, true);
+    ctx.fillStyle = M4_4_COLORS.plazaCurb;
+    ctx.fill('evenodd');
+    // Centre medallion.
+    ctx.beginPath();
+    ctx.arc(cx, cy, R * 0.16, 0, Math.PI * 2);
+    ctx.fillStyle = '#7f8579';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(35, 41, 35, 0.45)';
+    ctx.lineWidth = Math.max(2, W * 0.006);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(cx, cy, R * 0.075, 0, Math.PI * 2);
+    ctx.fillStyle = '#9ba18f';
+    ctx.fill();
+    var rng = makeRngFromText('plaza-paving');
+    for (k = 0; k < 1100; k++) {
+      var px = rng() * W, py = rng() * H;
+      if (Math.hypot(px - cx, py - cy) <= R) {
+        fillRect(ctx, px, py, 1 + rng() * 1.8, 1 + rng() * 1.8,
+          rng() < 0.5 ? 'rgba(255, 255, 255, 0.045)' : 'rgba(20, 26, 20, 0.07)');
+      }
+    }
+  }
+
+  function paintWaterTexture(ctx, W, H, points, bounds, seed) {
+    var rangeX = Math.max(1e-6, bounds.maxX - bounds.minX);
+    var rangeZ = Math.max(1e-6, bounds.maxZ - bounds.minZ);
+    var sx = W / rangeX;
+    var sz = H / rangeZ;
+    function tx(x) { return (x - bounds.minX) * sx; }
+    function tz(z) { return (z - bounds.minZ) * sz; }
+    function traceWater() {
+      ctx.beginPath();
+      for (var i = 0; i < points.length; i++) {
+        var px = tx(points[i][0]);
+        var py = tz(points[i][1]);
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+    }
+    fillRect(ctx, 0, 0, W, H, M4_4_COLORS.waterBase);
+    ctx.save();
+    traceWater();
+    ctx.clip();
+
+    // Deep lake-blue centre (#2f7fa8) fading to the lighter lake-blue rim
+    // (#4fa3c7); the shallow tint below stays beside the bank instead of
+    // becoming a wide pale shoreline strip.
+    var center = polygonCentroid(points);
+    var centerX = tx(center.x);
+    var centerY = tz(center.z);
+    var depth = ctx.createRadialGradient(centerX, centerY, Math.min(W, H) * 0.08,
+      centerX, centerY, Math.hypot(W, H) * 0.6);
+    depth.addColorStop(0, 'rgba(47, 127, 168, 0.92)');
+    depth.addColorStop(0.55, 'rgba(47, 127, 168, 0.55)');
+    depth.addColorStop(1, 'rgba(47, 127, 168, 0)');
+    ctx.fillStyle = depth;
+    ctx.fillRect(0, 0, W, H);
+
+    // Narrow, soft shallow-water tint: low-alpha blurred strokes accumulate
+    // toward the clipped edge and fade into the deep centre.
+    var ppm = (sx + sz) / 2;
+    var band = Math.min(2.2, Math.max(0.8, Math.min(rangeX, rangeZ) * 0.042));
+    var bandPx = band * ppm;
+    var supportsFilter = 'filter' in ctx;
+    if (supportsFilter) ctx.filter = 'blur(' + Math.max(1.5, bandPx * 0.35).toFixed(2) + 'px)';
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    for (var layer = 0; layer < 5; layer++) {
+      traceWater();
+      ctx.lineWidth = Math.max(2, bandPx * 2 * (1 - layer * 0.12));
+      ctx.strokeStyle = 'rgba(150, 205, 222, ' + (0.085 + layer * 0.008).toFixed(3) + ')';
+      ctx.stroke();
+    }
+    if (supportsFilter) ctx.filter = 'none';
+
+    // Soft blue depth mottling; no static highlight lines and no near-black blobs.
+    var rng = makeRngFromText('water-depth:' + seed);
+    for (var n = 0; n < 24; n++) {
+      var px = rng() * W;
+      var py = rng() * H;
+      var radius = (0.6 + rng() * 1.6) * Math.max(W, H) * 0.08;
+      var blob = ctx.createRadialGradient(px, py, 0, px, py, radius);
+      var dark = rng() < 0.62;
+      blob.addColorStop(0, dark ? 'rgba(30, 96, 135, 0.10)' : 'rgba(160, 214, 232, 0.055)');
+      blob.addColorStop(1, dark ? 'rgba(30, 96, 135, 0)' : 'rgba(160, 214, 232, 0)');
+      ctx.fillStyle = blob;
+      ctx.fillRect(px - radius, py - radius, radius * 2, radius * 2);
+    }
+    ctx.restore();
+  }
+
+  function createWaterTexture(THREE, water, points, bounds, anisotropy) {
+    var rangeX = Math.max(1e-6, bounds.maxX - bounds.minX);
+    var rangeZ = Math.max(1e-6, bounds.maxZ - bounds.minZ);
+    var aspect = rangeX / rangeZ;
+    var width = 256, height = 256;
+    if (aspect >= 1.55) { width = 512; height = 256; }
+    else if (aspect <= 0.645) { width = 256; height = 512; }
+    return createCanvasTexture(THREE, width, height, function (ctx, w, h) {
+      paintWaterTexture(ctx, w, h, points, bounds, water.id);
+    }, 'Water:' + water.id, anisotropy);
+  }
+
+  function paintWaterRippleTexture(ctx, W, H, seed) {
+    ctx.clearRect(0, 0, W, H);
+    var rng = makeRngFromText(seed || 'water-ripple-overlay');
+    var supportsFilter = 'filter' in ctx;
+    if (supportsFilter) ctx.filter = 'blur(1.4px)';
+    ctx.lineCap = 'round';
+    for (var i = 0; i < 44; i++) {
+      var x0 = rng() * W;
+      var y0 = rng() * H;
+      var length = (0.14 + rng() * 0.24) * W;
+      var amplitude = 2 + rng() * 4.5;
+      var slope = (rng() - 0.5) * 0.16;
+      var light = rng() < 0.7;
+      var alpha = (light ? 0.24 : 0.18) + rng() * 0.16;
+      ctx.strokeStyle = light
+        ? 'rgba(214, 240, 250, ' + alpha.toFixed(3) + ')'
+        : 'rgba(14, 62, 96, ' + alpha.toFixed(3) + ')';
+      ctx.lineWidth = Math.max(1.2, (1.0 + rng() * 1.8) * W / 256);
+      // Draw wrapped copies so the scrolling tile remains seamless.
+      for (var ox = -1; ox <= 1; ox++) {
+        for (var oy = -1; oy <= 1; oy++) {
+          var bx = x0 + ox * W;
+          var by = y0 + oy * H;
+          ctx.beginPath();
+          ctx.moveTo(bx, by);
+          ctx.bezierCurveTo(bx + length * 0.32, by - amplitude + length * slope * 0.3,
+            bx + length * 0.68, by + amplitude + length * slope * 0.7,
+            bx + length, by + length * slope);
+          ctx.stroke();
+        }
+      }
+    }
+    if (supportsFilter) ctx.filter = 'none';
+  }
+
+  function createWaterRippleTexture(THREE, anisotropy, seed) {
+    var texture = createCanvasTexture(THREE, 256, 256, function (ctx, W, H) {
+      paintWaterRippleTexture(ctx, W, H, seed);
+    }, 'Water:Ripples:' + (seed || 'main'), anisotropy);
+    if (texture) {
+      texture.wrapS = THREE.RepeatWrapping;
+      texture.wrapT = THREE.RepeatWrapping;
+      // One upload after changing wrap mode; offset animation needs no re-upload.
+      texture.needsUpdate = true;
+    }
+    return texture;
+  }
+
+  // Even arc-length resampling of a closed outline. The returned ring always
+  // closes on itself (the last sample connects back to the first).
+  function resampleClosedLoop(points, targetSpacing) {
+    var n = points.length;
+    var segmentLengths = new Array(n);
+    var perimeter = 0;
+    for (var i = 0; i < n; i++) {
+      var a = points[i];
+      var b = points[(i + 1) % n];
+      segmentLengths[i] = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      perimeter += segmentLengths[i];
+    }
+    if (!(perimeter > 1e-6)) return [];
+    var count = Math.max(8, Math.round(perimeter / Math.max(0.5, targetSpacing || 2.2)));
+    var step = perimeter / count;
+    var ring = [];
+    var segment = 0;
+    var segmentStart = 0;
+    for (var k = 0; k < count; k++) {
+      var distance = k * step;
+      while (segment < n - 1 && distance >= segmentStart + segmentLengths[segment]) {
+        segmentStart += segmentLengths[segment];
+        segment++;
+      }
+      var from = points[segment];
+      var to = points[(segment + 1) % n];
+      var len = segmentLengths[segment];
+      var t = len > 1e-9 ? (distance - segmentStart) / len : 0;
+      t = Math.max(0, Math.min(1, t));
+      ring.push([from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t]);
+    }
+    return ring;
+  }
+
+  // Build every fence as a fully closed ring. Point-set (polygon) shorelines are
+  // walked edge by edge with a post at every vertex, so every rail stays on the
+  // inset outline even at concave corners; smooth ellipse shorelines use even
+  // arc-length spacing. Either way the last rail closes back onto the first post.
+  function collectWaterFenceLayout(fenceSources) {
+    var posts = [];
+    var rails = [];
+    fenceSources.forEach(function (source) {
+      var points = insetPolygonPoints(source.points, WATER_FENCE_INSET);
+      if (source.water.shape === 'polygon') {
+        for (var i = 0; i < points.length; i++) {
+          var a = points[i];
+          var b = points[(i + 1) % points.length];
+          var length = Math.hypot(b[0] - a[0], b[1] - a[1]);
+          var pieces = Math.max(1, Math.ceil(length / WATER_FENCE_POST_SPACING));
+          for (var k = 0; k < pieces; k++) {
+            var t0 = k / pieces;
+            var t1 = (k + 1) / pieces;
+            var p0 = [a[0] + (b[0] - a[0]) * t0, a[1] + (b[1] - a[1]) * t0];
+            var p1 = [a[0] + (b[0] - a[0]) * t1, a[1] + (b[1] - a[1]) * t1];
+            posts.push(p0);
+            rails.push({ x1: p0[0], z1: p0[1], x2: p1[0], z2: p1[1] });
+          }
+        }
+      } else {
+        var ring = resampleClosedLoop(points, WATER_FENCE_POST_SPACING);
+        if (ring.length < 3) return;
+        for (var j = 0; j < ring.length; j++) {
+          var p = ring[j];
+          var q = ring[(j + 1) % ring.length];
+          posts.push([p[0], p[1]]);
+          rails.push({ x1: p[0], z1: p[1], x2: q[0], z2: q[1] });
+        }
+      }
+    });
+    return { posts: posts, rails: rails };
+  }
+
+  function buildWaterFenceGroup(THREE, layout, material, parent) {
+    var group = new THREE.Group();
+    group.name = 'WaterShoreFences';
+    parent.add(group);
+    if (!layout.posts.length) return group;
+    var geometry = new THREE.BoxGeometry(1, 1, 1);
+    var dummy = new THREE.Object3D();
+    var postMesh = new THREE.InstancedMesh(geometry, material, layout.posts.length);
+    postMesh.name = 'water-fence-posts';
+    postMesh.frustumCulled = false;
+    postMesh.castShadow = false;
+    postMesh.receiveShadow = true;
+    if (postMesh.instanceMatrix && postMesh.instanceMatrix.setUsage) postMesh.instanceMatrix.setUsage(THREE.StaticDrawUsage);
+    for (var i = 0; i < layout.posts.length; i++) {
+      dummy.position.set(layout.posts[i][0], WATER_BANK_TOP_Y + 0.46, layout.posts[i][1]);
+      dummy.rotation.set(0, 0, 0);
+      dummy.scale.set(0.085, 0.92, 0.085);
+      dummy.updateMatrix();
+      postMesh.setMatrixAt(i, dummy.matrix);
+    }
+    postMesh.instanceMatrix.needsUpdate = true;
+    group.add(postMesh);
+
+    if (!layout.rails.length) return group;
+    var railMesh = new THREE.InstancedMesh(geometry, material, layout.rails.length * 2);
+    railMesh.name = 'water-fence-rails';
+    railMesh.frustumCulled = false;
+    railMesh.castShadow = false;
+    railMesh.receiveShadow = true;
+    if (railMesh.instanceMatrix && railMesh.instanceMatrix.setUsage) railMesh.instanceMatrix.setUsage(THREE.StaticDrawUsage);
+    for (var r = 0; r < layout.rails.length; r++) {
+      var rail = layout.rails[r];
+      var dx = rail.x2 - rail.x1;
+      var dz = rail.z2 - rail.z1;
+      var length = Math.hypot(dx, dz);
+      var yaw = Math.atan2(-dz, dx);
+      for (var level = 0; level < 2; level++) {
+        dummy.position.set((rail.x1 + rail.x2) / 2, WATER_BANK_TOP_Y + (level === 0 ? 0.4 : 0.8), (rail.z1 + rail.z2) / 2);
+        dummy.rotation.set(0, yaw, 0);
+        dummy.scale.set(length + 0.06, level === 0 ? 0.048 : 0.07, level === 0 ? 0.048 : 0.07);
+        dummy.updateMatrix();
+        railMesh.setMatrixAt(r * 2 + level, dummy.matrix);
+      }
+    }
+    railMesh.instanceMatrix.needsUpdate = true;
+    group.add(railMesh);
+    return group;
+  }
+
+  function paintGoalNetTexture(ctx, W, H) {
+    ctx.clearRect(0, 0, W, H);
+    ctx.strokeStyle = 'rgba(234, 242, 236, 0.9)';
+    ctx.lineWidth = Math.max(1, W * 0.02);
+    var i;
+    for (i = 0; i <= 8; i++) {
+      ctx.beginPath();
+      ctx.moveTo((W * i) / 8, 0);
+      ctx.lineTo((W * i) / 8, H);
+      ctx.stroke();
+    }
+    for (i = 0; i <= 6; i++) {
+      ctx.beginPath();
+      ctx.moveTo(0, (H * i) / 6);
+      ctx.lineTo(W, (H * i) / 6);
+      ctx.stroke();
+    }
+  }
+
+  function makeGoalNetGeometry(THREE, positions, uvs, indices) {
+    var geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    geometry.setIndex(indices);
+    geometry.computeVertexNormals();
+    return geometry;
+  }
+
+  // Back net spans from the crossbar (front, x=0, y=height) down to the rear
+  // bottom bar (x=side*depth, y=0), so every edge lies on a frame member.
+  function makeGoalBackNetGeometry(THREE, width, height, depth, side, tile) {
+    var slope = Math.sqrt(depth * depth + height * height);
+    var half = width / 2;
+    var positions = [
+      0, height, -half,
+      0, height, half,
+      side * depth, 0, half,
+      side * depth, 0, -half
+    ];
+    var uvs = [
+      0, slope / tile,
+      width / tile, slope / tile,
+      width / tile, 0,
+      0, 0
+    ];
+    return makeGoalNetGeometry(THREE, positions, uvs, [0, 1, 2, 0, 2, 3]);
+  }
+
+  // Side net triangle: front post, diagonal support and ground/base edge.
+  function makeGoalSideNetGeometry(THREE, height, depth, side, z, tile) {
+    var positions = [
+      0, 0, z,
+      0, height, z,
+      side * depth, 0, z
+    ];
+    var uvs = [
+      0, 0,
+      0, height / tile,
+      depth / tile, 0
+    ];
+    return makeGoalNetGeometry(THREE, positions, uvs, [0, 1, 2]);
+  }
+
+  // Football goals are decorative low-poly frames inside the original pitch
+  // outline (the data football fields are axis-aligned, rotationY = 0).
+  function buildGoal(THREE, field, side, frameMaterial, netMaterial) {
+    var GOAL_WIDTH = 4.2;
+    var GOAL_HEIGHT = 2.0;
+    var GOAL_DEPTH = 1.0;
+    var GOAL_INSET = 1.3;
+    var group = new THREE.Group();
+    group.name = 'field:' + field.id + ':goal:' + (side >= 0 ? '+x' : '-x');
+    group.position.set(field.x + side * (field.width / 2 - GOAL_INSET), 0.05, field.z);
+    var postGeometry = new THREE.BoxGeometry(0.12, GOAL_HEIGHT, 0.12);
+    var leftPost = new THREE.Mesh(postGeometry, frameMaterial);
+    leftPost.name = 'goal-post-left';
+    leftPost.position.set(0, GOAL_HEIGHT / 2, -GOAL_WIDTH / 2);
+    leftPost.castShadow = true;
+    group.add(leftPost);
+    var rightPost = new THREE.Mesh(postGeometry, frameMaterial);
+    rightPost.name = 'goal-post-right';
+    rightPost.position.set(0, GOAL_HEIGHT / 2, GOAL_WIDTH / 2);
+    rightPost.castShadow = true;
+    group.add(rightPost);
+    var crossbar = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.12, GOAL_WIDTH + 0.12), frameMaterial);
+    crossbar.name = 'goal-crossbar';
+    crossbar.position.set(0, GOAL_HEIGHT, 0);
+    crossbar.castShadow = true;
+    group.add(crossbar);
+    var supportLength = Math.sqrt(GOAL_DEPTH * GOAL_DEPTH + GOAL_HEIGHT * GOAL_HEIGHT);
+    var supportGeometry = new THREE.BoxGeometry(supportLength, 0.08, 0.08);
+    var supportAngle = Math.atan2(-GOAL_HEIGHT, side * GOAL_DEPTH);
+    var zSigns = [-1, 1];
+    for (var k = 0; k < zSigns.length; k++) {
+      var support = new THREE.Mesh(supportGeometry, frameMaterial);
+      support.name = 'goal-support';
+      support.position.set(side * GOAL_DEPTH / 2, GOAL_HEIGHT / 2, zSigns[k] * GOAL_WIDTH / 2);
+      support.rotation.z = supportAngle;
+      group.add(support);
+    }
+    var backBar = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.08, GOAL_WIDTH), frameMaterial);
+    backBar.name = 'goal-back-bar';
+    backBar.position.set(side * GOAL_DEPTH, 0.04, 0);
+    group.add(backBar);
+    // Nets follow the existing frame: the back net slopes from the crossbar to
+    // the rear bottom bar (side edges along the diagonal supports), and the side
+    // nets close the triangles between front post, support and ground edge.
+    var GOAL_NET_TILE = 1.8;
+    var backNet = new THREE.Mesh(makeGoalBackNetGeometry(THREE, GOAL_WIDTH, GOAL_HEIGHT, GOAL_DEPTH, side, GOAL_NET_TILE), netMaterial);
+    backNet.name = 'goal-net';
+    group.add(backNet);
+    var sideNetZ = [-GOAL_WIDTH / 2, GOAL_WIDTH / 2];
+    var sideNetNames = ['goal-net-side-left', 'goal-net-side-right'];
+    for (var sn = 0; sn < sideNetZ.length; sn++) {
+      var sideNet = new THREE.Mesh(makeGoalSideNetGeometry(THREE, GOAL_HEIGHT, GOAL_DEPTH, side, sideNetZ[sn], GOAL_NET_TILE), netMaterial);
+      sideNet.name = sideNetNames[sn];
+      group.add(sideNet);
+    }
+    group.userData = { kind: 'football-goal', decorative: true };
+    return group;
+  }
+
+  // ---- M4-4: road surfaces (continuous mitred ribbons) + procedural curb overlay ----
+  // Each road gets its own surface height (highest: through roads, lowest: side
+  // roads) plus a matching polygon offset, so crossing/overlapping roads never
+  // share a coplanar layer. Curbs are painted into one road-network CanvasTexture
+  // overlay (union footprint minus union of inset footprints), so they follow the
+  // real road outline, clip cleanly at junction mouths and never create loose 3D
+  // curb fragments. No junction discs are generated.
+  var ROAD_SURFACE_BASE_Y = 0.045;
+  var ROAD_SURFACE_Y_STEP = 0.003;
+  var ROAD_SURFACE_PRIORITY = {
+    'liyuan-road': 0,
+    'xuetang-road': 1,
+    'ruohai-ring': 2,
+    'linyin-road': 3,
+    'yixian-avenue': 4
+  };
+  var ROAD_CURB_WIDTH_RATIO = 0.085;
+  var ROAD_CURB_MIN_WIDTH = 0.24;
+  var ROAD_CURB_MAX_WIDTH = 0.38;
+  var ROAD_CURB_OVERLAY_Y = 0.058;
+  var ROAD_CURB_OVERLAY_WIDTH = 4096;
+  var ROAD_CURB_OVERLAY_HEIGHT = 2048;
+  var ROAD_CURB_OVERLAY_MARGIN = 2;
+  var ROAD_TILE_METERS = 4;
+  // Circular plazas sit (visually) above the road network; this offset is only
+  // a draw height and never changes plaza coordinates, radius, collision or
+  // walkability.
+  var PLAZA_SURFACE_Y = 0.075;
+  var PLAZA_SKIRT_TOP_Y = 0.074;
+
+  function roadPriority(road) {
+    var priority = ROAD_SURFACE_PRIORITY[road.id];
+    return typeof priority === 'number' ? priority : 0;
+  }
+
+  function roadSurfaceY(road) {
+    return ROAD_SURFACE_BASE_Y + roadPriority(road) * ROAD_SURFACE_Y_STEP;
+  }
+
+  function roadCurbWidth(road) {
+    return Math.max(ROAD_CURB_MIN_WIDTH, Math.min(ROAD_CURB_MAX_WIDTH, road.width * ROAD_CURB_WIDTH_RATIO));
+  }
+
+  // Offset a polyline vertex perpendicular to the road. Positive offsets go to
+  // the left of travel, negative to the right; mitre joins make consecutive
+  // ribbon quads share their cross-section edge (no overlaps, no wedge gaps).
+  function offsetRoadPoint(points, index, offset) {
+    var n = points.length;
+    var cur = points[index];
+    var inDx, inDz, outDx, outDz;
+    if (index > 0) {
+      var prev = points[index - 1];
+      inDx = cur[0] - prev[0];
+      inDz = cur[1] - prev[1];
+    } else if (n > 1) {
+      inDx = points[1][0] - cur[0];
+      inDz = points[1][1] - cur[1];
+    } else {
+      return [cur[0], cur[1]];
+    }
+    if (index < n - 1) {
+      var next = points[index + 1];
+      outDx = next[0] - cur[0];
+      outDz = next[1] - cur[1];
+    } else {
+      outDx = inDx;
+      outDz = inDz;
+    }
+    var inLen = Math.hypot(inDx, inDz) || 1;
+    var outLen = Math.hypot(outDx, outDz) || 1;
+    inDx /= inLen; inDz /= inLen; outDx /= outLen; outDz /= outLen;
+    var inNx = -inDz, inNz = inDx;
+    var outNx = -outDz, outNz = outDx;
+    var mx = inNx + outNx;
+    var mz = inNz + outNz;
+    var ml = Math.hypot(mx, mz);
+    if (ml < 1e-6) { mx = outNx; mz = outNz; ml = 1; }
+    mx /= ml; mz /= ml;
+    var dot = outNx * mx + outNz * mz;
+    if (dot < 0.25) dot = 0.25;
+    var sign = offset >= 0 ? 1 : -1;
+    var distance = Math.abs(offset) / dot;
+    return [cur[0] + mx * sign * distance, cur[1] + mz * sign * distance];
+  }
+
+  // True inside a road's ribbon footprint (per-segment rectangle, no round end
+  // caps), expanded by margin; used to detect true dead-end road endpoints.
+  function pointInRoadFootprint(px, pz, road, margin) {
+    var half = road.width / 2 + margin;
+    var points = road.points;
+    for (var i = 0; i + 1 < points.length; i++) {
+      var ax = points[i][0], az = points[i][1];
+      var dx = points[i + 1][0] - ax, dz = points[i + 1][1] - az;
+      var l2 = dx * dx + dz * dz;
+      if (l2 < 1e-12) continue;
+      var t = ((px - ax) * dx + (pz - az) * dz) / l2;
+      if (t < -1e-6 || t > 1 + 1e-6) continue;
+      var ct = Math.max(0, Math.min(1, t));
+      if (Math.hypot(px - (ax + dx * ct), pz - (az + dz * ct)) <= half) return true;
+    }
+    return false;
+  }
+
+  function makeRoadRibbonGeometry(THREE, road, roadY) {
+    var points = road.points;
+    var half = road.width / 2;
+    var positions = [];
+    var uvs = [];
+    var indices = [];
+    var distance = 0;
+    for (var i = 0; i < points.length; i++) {
+      if (i > 0) distance += Math.hypot(points[i][0] - points[i - 1][0], points[i][1] - points[i - 1][1]);
+      var left = offsetRoadPoint(points, i, half);
+      var right = offsetRoadPoint(points, i, -half);
+      positions.push(left[0], roadY, left[1], right[0], roadY, right[1]);
+      uvs.push(0, distance / ROAD_TILE_METERS, 1, distance / ROAD_TILE_METERS);
+    }
+    for (i = 0; i < points.length - 1; i++) {
+      var a = i * 2;
+      var b = a + 1;
+      var c = (i + 1) * 2;
+      var d = c + 1;
+      indices.push(a, c, b, b, c, d);
+    }
+    var geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    geometry.setIndex(indices);
+    geometry.computeVertexNormals();
+    return geometry;
+  }
+
+  function roadOverlayBounds(roads) {
+    var minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+    for (var i = 0; i < roads.length; i++) {
+      var road = roads[i];
+      var pad = road.width / 2 + roadCurbWidth(road) + ROAD_CURB_OVERLAY_MARGIN;
+      for (var j = 0; j < road.points.length; j++) {
+        minX = Math.min(minX, road.points[j][0] - pad);
+        maxX = Math.max(maxX, road.points[j][0] + pad);
+        minZ = Math.min(minZ, road.points[j][1] - pad);
+        maxZ = Math.max(maxZ, road.points[j][1] + pad);
+      }
+    }
+    return { minX: minX, maxX: maxX, minZ: minZ, maxZ: maxZ };
+  }
+
+  function roadEndpointCoveredByOther(road, endIndex, roads) {
+    var p = road.points[endIndex];
+    for (var i = 0; i < roads.length; i++) {
+      if (roads[i] === road) continue;
+      if (pointInRoadFootprint(p[0], p[1], roads[i], 0)) return true;
+    }
+    return false;
+  }
+
+  function paintRoadCurbOverlayTexture(ctx, W, H, roads, bounds) {
+    var rangeX = Math.max(1e-6, bounds.maxX - bounds.minX);
+    var rangeZ = Math.max(1e-6, bounds.maxZ - bounds.minZ);
+    function tx(x) { return (x - bounds.minX) / rangeX * W; }
+    function tz(z) { return (z - bounds.minZ) / rangeZ * H; }
+    function traceRibbon(road, inset) {
+      var points = road.points;
+      var distance = road.width / 2 - inset;
+      var left = [];
+      var right = [];
+      for (var i = 0; i < points.length; i++) {
+        left.push(offsetRoadPoint(points, i, distance));
+        right.push(offsetRoadPoint(points, i, -distance));
+      }
+      ctx.beginPath();
+      ctx.moveTo(tx(left[0][0]), tz(left[0][1]));
+      for (i = 1; i < left.length; i++) ctx.lineTo(tx(left[i][0]), tz(left[i][1]));
+      for (i = right.length - 1; i >= 0; i--) ctx.lineTo(tx(right[i][0]), tz(right[i][1]));
+      ctx.closePath();
+    }
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = M4_4_COLORS.roadCurb;
+    // 1) Union of every road footprint, in curb colour.
+    ctx.globalCompositeOperation = 'source-over';
+    for (var r = 0; r < roads.length; r++) {
+      traceRibbon(roads[r], 0);
+      ctx.fill();
+    }
+    // 2) Erase every road's interior. What remains is the outer curb band of the
+    //    whole road network: no line can cross a junction mouth or overlap a
+    //    neighbouring road.
+    ctx.globalCompositeOperation = 'destination-out';
+    for (r = 0; r < roads.length; r++) {
+      traceRibbon(roads[r], roadCurbWidth(roads[r]));
+      ctx.fill();
+    }
+    // 3) True dead ends get a transverse curb return. Shared endpoints do not,
+    //    so junction mouths stay open.
+    ctx.globalCompositeOperation = 'source-over';
+    for (r = 0; r < roads.length; r++) {
+      var road = roads[r];
+      var points = road.points;
+      var half = road.width / 2;
+      var curb = roadCurbWidth(road);
+      var ends = [0, points.length - 1];
+      for (var e = 0; e < ends.length; e++) {
+        var idx = ends[e];
+        if (roadEndpointCoveredByOther(road, idx, roads)) continue;
+        var p = points[idx];
+        var neighbor = idx === 0 ? points[1] : points[points.length - 2];
+        var vx = neighbor[0] - p[0];
+        var vz = neighbor[1] - p[1];
+        var len = Math.hypot(vx, vz) || 1;
+        vx /= len;
+        vz /= len;
+        var l0 = offsetRoadPoint(points, idx, half);
+        var r0 = offsetRoadPoint(points, idx, -half);
+        var l1 = [l0[0] + vx * curb, l0[1] + vz * curb];
+        var r1 = [r0[0] + vx * curb, r0[1] + vz * curb];
+        ctx.beginPath();
+        ctx.moveTo(tx(l0[0]), tz(l0[1]));
+        ctx.lineTo(tx(l1[0]), tz(l1[1]));
+        ctx.lineTo(tx(r1[0]), tz(r1[1]));
+        ctx.lineTo(tx(r0[0]), tz(r0[1]));
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+    ctx.globalCompositeOperation = 'source-over';
+  }
+
+  function makeRoadCurbOverlayGeometry(THREE, bounds, y) {
+    var positions = [
+      bounds.minX, y, bounds.minZ,
+      bounds.maxX, y, bounds.minZ,
+      bounds.maxX, y, bounds.maxZ,
+      bounds.minX, y, bounds.maxZ
+    ];
+    var uvs = [0, 1, 1, 1, 1, 0, 0, 0];
+    var geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    geometry.setIndex([0, 2, 1, 0, 3, 2]);
+    geometry.computeVertexNormals();
+    return geometry;
+  }
+
   function createScene(options) {
     var THREE = global.THREE;
     if (!THREE) throw new Error('Three.js 未加载：找不到全局 THREE，请检查 lib/three.min.js。');
@@ -1012,6 +2087,9 @@
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.autoClear = true;
+    var maxAnisotropy = renderer.capabilities && typeof renderer.capabilities.getMaxAnisotropy === 'function'
+      ? Math.min(4, renderer.capabilities.getMaxAnisotropy())
+      : 4;
 
     var scene = new THREE.Scene();
     scene.name = 'CampusGrayboxScene';
@@ -1092,124 +2170,355 @@
     scene.add(boardInset);
 
     var campusLandMaterial = new THREE.MeshStandardMaterial({ color: STYLE.campusLand, roughness: 0.97, metalness: 0 });
-    var campusLand = new THREE.Mesh(makeXZShapeGeometry(THREE, data.boundary), campusLandMaterial);
+    var campusLand = new THREE.Mesh(makeXZShapeGeometry(THREE, data.boundary, data.waters.map(waterFootprintPoints)), campusLandMaterial);
     campusLand.name = 'CampusLand';
     campusLand.position.y = 0;
     campusLand.receiveShadow = true;
     scene.add(campusLand);
 
-    // ---- Waters ----
-    var waterMaterial = new THREE.MeshStandardMaterial({ color: STYLE.water, roughness: 0.34, metalness: 0.08 });
+    // ---- Waters: recessed blue-green surfaces, low-poly banks and slow ripples ----
+    var waterMaterial = new THREE.MeshStandardMaterial({ color: STYLE.water, roughness: 0.68, metalness: 0 });
+    waterMaterial.name = 'water:fallback';
     var waterGroup = new THREE.Group();
     waterGroup.name = 'WaterBodies';
+    var waterRippleTexture = createWaterRippleTexture(THREE, maxAnisotropy, 'water-ripple-main');
+    var waterRippleTexture2 = createWaterRippleTexture(THREE, maxAnisotropy, 'water-ripple-secondary');
+    if (waterRippleTexture2) waterRippleTexture2.repeat.set(WATER_RIPPLE_TILE2_SCALE, WATER_RIPPLE_TILE2_SCALE);
+    var waterRippleMaterial = null;
+    var waterRippleMaterial2 = null;
+    if (waterRippleTexture) {
+      waterRippleMaterial = new THREE.MeshStandardMaterial({
+        map: waterRippleTexture,
+        transparent: true,
+        opacity: 0.68,
+        roughness: 0.78,
+        metalness: 0,
+        depthWrite: false,
+        side: THREE.DoubleSide
+      });
+      waterRippleMaterial.name = 'water:ripples';
+    }
+    if (waterRippleTexture2) {
+      waterRippleMaterial2 = new THREE.MeshStandardMaterial({
+        map: waterRippleTexture2,
+        transparent: true,
+        opacity: 0.46,
+        roughness: 0.78,
+        metalness: 0,
+        depthWrite: false,
+        side: THREE.DoubleSide
+      });
+      waterRippleMaterial2.name = 'water:ripples-secondary';
+    }
+    var waterBedMaterial = new THREE.MeshStandardMaterial({ color: M4_4_COLORS.waterBed, roughness: 1, metalness: 0 });
+    waterBedMaterial.name = 'water:bed';
+    var waterBankMaterial = new THREE.MeshStandardMaterial({ color: M4_4_COLORS.waterBank, roughness: 0.96, metalness: 0, side: THREE.DoubleSide });
+    waterBankMaterial.name = 'water:bank';
+    var waterBankLipMaterial = new THREE.MeshStandardMaterial({ color: M4_4_COLORS.waterBankLip, roughness: 0.94, metalness: 0, side: THREE.DoubleSide });
+    waterBankLipMaterial.name = 'water:bank-lip';
+    var waterFenceMaterial = new THREE.MeshStandardMaterial({ color: 0x46524c, roughness: 0.93, metalness: 0 });
+    waterFenceMaterial.name = 'water:fence';
     var waterLabels = [];
+    var waterFenceSources = [];
     data.waters.forEach(function (w) {
-      var pts;
-      var labelAt;
-      if (w.shape === 'polygon') {
-        pts = w.polygon;
-        labelAt = polygonCentroid(w.polygon);
-      } else {
-        pts = ellipsePoints(w.x, w.z, w.rx, w.rz, w.rotationY || 0, 56);
-        labelAt = { x: w.x, z: w.z };
-      }
-      var mesh = new THREE.Mesh(makeXZShapeGeometry(THREE, pts), waterMaterial);
+      var pts = waterFootprintPoints(w);
+      var labelAt = w.shape === 'polygon'
+        ? polygonCentroid(w.polygon)
+        : { x: w.x, z: w.z };
+      var waterBounds = boundsOfPoints(pts);
+      var waterTexture = createWaterTexture(THREE, w, pts, waterBounds, maxAnisotropy);
+      // A light blue emissive keeps the lake blue (never black) through morning
+      // and dusk while the opaque texture stays fixed under the scrolling ripples.
+      var waterSurfaceMaterial = new THREE.MeshStandardMaterial(waterTexture
+        ? { map: waterTexture, roughness: 0.7, metalness: 0, emissive: 0x1b5878, emissiveIntensity: 0.32 }
+        : { color: STYLE.water, roughness: 0.68, metalness: 0, emissive: 0x1b5878, emissiveIntensity: 0.32 });
+      waterSurfaceMaterial.name = 'water:surface:' + w.id;
+      var waterGeometry = makeXZShapeGeometry(THREE, pts);
+      normalizeWorldShapeUVs(waterGeometry, waterBounds);
+      var mesh = new THREE.Mesh(waterGeometry, waterSurfaceMaterial);
       mesh.name = 'water:' + w.id;
-      mesh.position.y = 0.02;
+      mesh.position.y = WATER_SURFACE_Y;
       mesh.receiveShadow = true;
-      mesh.userData = { id: w.id, name: w.name, walkable: w.walkable };
+      mesh.userData = { id: w.id, name: w.name, walkable: w.walkable, role: 'surface', surfaceY: WATER_SURFACE_Y };
       waterGroup.add(mesh);
+
+      if ((waterRippleTexture && waterRippleMaterial) || (waterRippleTexture2 && waterRippleMaterial2)) {
+        var rippleGeometry = waterGeometry.clone();
+        setWorldTiledShapeUVs(rippleGeometry, WATER_RIPPLE_TILE_METERS);
+        if (waterRippleTexture && waterRippleMaterial) {
+          var rippleMesh = new THREE.Mesh(rippleGeometry, waterRippleMaterial);
+          rippleMesh.name = 'water:' + w.id + ':ripples';
+          rippleMesh.position.y = WATER_SURFACE_Y + 0.006;
+          rippleMesh.renderOrder = 1;
+          waterGroup.add(rippleMesh);
+        }
+        if (waterRippleTexture2 && waterRippleMaterial2) {
+          var rippleMesh2 = new THREE.Mesh(rippleGeometry, waterRippleMaterial2);
+          rippleMesh2.name = 'water:' + w.id + ':ripples-secondary';
+          rippleMesh2.position.y = WATER_SURFACE_Y + 0.008;
+          rippleMesh2.renderOrder = 2;
+          waterGroup.add(rippleMesh2);
+        }
+      }
+
+      // Dark bed closes the bottom of the recessed footprint.
+      var bedGeometry = makeXZShapeGeometry(THREE, pts);
+      var bedMesh = new THREE.Mesh(bedGeometry, waterBedMaterial);
+      bedMesh.name = 'water:' + w.id + ':bed';
+      bedMesh.position.y = WATER_BED_Y;
+      bedMesh.receiveShadow = true;
+      waterGroup.add(bedMesh);
+
+      // Flat stone lip + short outer face + low-poly sloped revetment. All of it
+      // stays inside the original lake outline; no collision data is added.
+      var rimPoints = insetPolygonPoints(pts, WATER_BANK_RIM_INSET);
+      var bottomPoints = insetPolygonPoints(pts, WATER_BANK_BOTTOM_INSET);
+      var rimGeometry = makeWaterBankRimGeometry(THREE, pts, rimPoints, WATER_BANK_TOP_Y, WATER_BANK_TOP_Y - 0.026);
+      var rimMesh = new THREE.Mesh(rimGeometry, waterBankLipMaterial);
+      rimMesh.name = 'water:' + w.id + ':bank-rim';
+      rimMesh.receiveShadow = true;
+      waterGroup.add(rimMesh);
+      var slopeGeometry = makeWaterBankSlopeGeometry(THREE, rimPoints, bottomPoints, WATER_BANK_TOP_Y, WATER_BED_Y);
+      var slopeMesh = new THREE.Mesh(slopeGeometry, waterBankMaterial);
+      slopeMesh.name = 'water:' + w.id + ':bank-wall';
+      slopeMesh.receiveShadow = true;
+      waterGroup.add(slopeMesh);
+
       waterLabels.push({ text: w.name, x: labelAt.x, z: labelAt.z });
+      waterFenceSources.push({ water: w, points: pts });
     });
+    var waterFenceLayout = collectWaterFenceLayout(waterFenceSources);
+    buildWaterFenceGroup(THREE, waterFenceLayout, waterFenceMaterial, waterGroup);
     scene.add(waterGroup);
 
-    // ---- Sports fields (ellipse tracks, rectangle pitch) ----
+    // ---- Sports fields (lane-lined tracks, grass infields, striped football pitch) ----
     var fieldGroup = new THREE.Group();
     fieldGroup.name = 'SportsFields';
-    var trackOuterMaterial = new THREE.MeshStandardMaterial({ color: STYLE.trackOuter, roughness: 0.9, metalness: 0 });
-    var trackInnerMaterial = new THREE.MeshStandardMaterial({ color: STYLE.trackInner, roughness: 0.95, metalness: 0 });
-    var footballMaterial = new THREE.MeshStandardMaterial({ color: STYLE.football, roughness: 0.95, metalness: 0 });
-    var fieldLineMaterial = new THREE.MeshStandardMaterial({ color: STYLE.fieldLine, roughness: 0.9, metalness: 0 });
     var fieldLabels = [];
+    var fieldLineMaterial = new THREE.MeshStandardMaterial({ color: 0xdfe5d7, roughness: 0.9, metalness: 0 });
+    fieldLineMaterial.name = 'field:line';
+    var trackSurfaceMaterial = null;
+    var infieldMaterial = null;
+    var footballMaterial = null;
+    var goalFrameMaterial = null;
+    var goalNetMaterial = null;
+    var trackSkirtMaterial = new THREE.MeshStandardMaterial({ color: M4_4_COLORS.skirtTrack, roughness: 0.95, metalness: 0, side: THREE.DoubleSide });
+    trackSkirtMaterial.name = 'field:track-skirt';
+    var pitchSkirtMaterial = new THREE.MeshStandardMaterial({ color: M4_4_COLORS.skirtField, roughness: 0.95, metalness: 0, side: THREE.DoubleSide });
+    pitchSkirtMaterial.name = 'field:pitch-skirt';
     data.fields.forEach(function (f) {
       if (f.shape === 'ellipse') {
-        var outer = new THREE.Mesh(makeXZShapeGeometry(THREE, ellipsePoints(f.x, f.z, f.rx, f.rz, f.rotationY || 0, 56)), trackOuterMaterial);
+        var outerPts = ellipsePoints(f.x, f.z, f.rx, f.rz, f.rotationY || 0, 56);
+        var outerGeometry = makeXZShapeGeometry(THREE, outerPts);
+        if (!trackSurfaceMaterial) {
+          var laneTexture = createCanvasTexture(THREE, 512, 512, paintTrackTexture, 'TrackLanes', maxAnisotropy);
+          trackSurfaceMaterial = new THREE.MeshStandardMaterial(laneTexture
+            ? { map: laneTexture, roughness: 0.9, metalness: 0 }
+            : { color: STYLE.trackOuter, roughness: 0.9, metalness: 0 });
+          trackSurfaceMaterial.name = 'field:track-surface';
+        }
+        normalizeFieldShapeUVs(outerGeometry, f.x, f.z, f.rx, f.rz, f.rotationY || 0);
+        var outer = new THREE.Mesh(outerGeometry, trackSurfaceMaterial);
         outer.name = 'field:' + f.id + ':track';
         outer.position.y = 0.03;
         outer.receiveShadow = true;
         fieldGroup.add(outer);
-        var inner = new THREE.Mesh(makeXZShapeGeometry(THREE, ellipsePoints(f.x, f.z, f.rx * 0.71, f.rz * 0.66, f.rotationY || 0, 56)), trackInnerMaterial);
+
+        var innerPts = ellipsePoints(f.x, f.z, f.rx * 0.71, f.rz * 0.66, f.rotationY || 0, 56);
+        var innerGeometry = makeXZShapeGeometry(THREE, innerPts);
+        if (!infieldMaterial) {
+          var infieldTexture = createCanvasTexture(THREE, 512, 512, paintInfieldTexture, 'InfieldGrass', maxAnisotropy);
+          infieldMaterial = new THREE.MeshStandardMaterial(infieldTexture
+            ? { map: infieldTexture, roughness: 0.96, metalness: 0 }
+            : { color: STYLE.trackInner, roughness: 0.95, metalness: 0 });
+          infieldMaterial.name = 'field:infield-grass';
+        }
+        normalizeFieldShapeUVs(innerGeometry, f.x, f.z, f.rx * 0.71, f.rz * 0.66, f.rotationY || 0);
+        var inner = new THREE.Mesh(innerGeometry, infieldMaterial);
         inner.name = 'field:' + f.id + ':infield';
         inner.position.y = 0.04;
         inner.receiveShadow = true;
         fieldGroup.add(inner);
+
+        var trackSkirt = new THREE.Mesh(makeEllipseSkirtGeometry(THREE, f.x, f.z, f.rx, f.rz, f.rotationY || 0, 56, 0.029), trackSkirtMaterial);
+        trackSkirt.name = 'field:' + f.id + ':track-edge';
+        trackSkirt.receiveShadow = true;
+        fieldGroup.add(trackSkirt);
       } else {
         var frame = new THREE.Mesh(makeXZShapeGeometry(THREE, rectPoints(f.x, f.z, f.width + 0.7, f.depth + 0.7, f.rotationY || 0)), fieldLineMaterial);
         frame.name = 'field:' + f.id + ':line';
         frame.position.y = 0.03;
         frame.receiveShadow = true;
         fieldGroup.add(frame);
-        var pitch = new THREE.Mesh(makeXZShapeGeometry(THREE, rectPoints(f.x, f.z, f.width, f.depth, f.rotationY || 0)), footballMaterial);
+
+        var pitchPts = rectPoints(f.x, f.z, f.width, f.depth, f.rotationY || 0);
+        var pitchGeometry = makeXZShapeGeometry(THREE, pitchPts);
+        if (!footballMaterial) {
+          var pitchTexture = createCanvasTexture(THREE, 512, 512, function (ctx, w, h) {
+            paintFootballTexture(ctx, w, h, f.width, f.depth);
+          }, 'FootballPitch', maxAnisotropy);
+          footballMaterial = new THREE.MeshStandardMaterial(pitchTexture
+            ? { map: pitchTexture, roughness: 0.95, metalness: 0 }
+            : { color: STYLE.football, roughness: 0.95, metalness: 0 });
+          footballMaterial.name = 'field:pitch-surface';
+        }
+        normalizeFieldShapeUVs(pitchGeometry, f.x, f.z, f.width / 2, f.depth / 2, f.rotationY || 0);
+        var pitch = new THREE.Mesh(pitchGeometry, footballMaterial);
         pitch.name = 'field:' + f.id + ':pitch';
         pitch.position.y = 0.04;
         pitch.receiveShadow = true;
         fieldGroup.add(pitch);
+
+        var pitchSkirt = new THREE.Mesh(makeRectSkirtGeometry(THREE, f.x, f.z, f.width + 0.7, f.depth + 0.7, f.rotationY || 0, 0.029), pitchSkirtMaterial);
+        pitchSkirt.name = 'field:' + f.id + ':edge';
+        pitchSkirt.receiveShadow = true;
+        fieldGroup.add(pitchSkirt);
+
+        if (f.kind === 'football') {
+          if (!goalFrameMaterial) {
+            goalFrameMaterial = new THREE.MeshStandardMaterial({ color: 0xeef2e8, roughness: 0.65, metalness: 0.04 });
+            goalFrameMaterial.name = 'field:goal-frame';
+          }
+          if (!goalNetMaterial) {
+            var netTexture = createCanvasTexture(THREE, 64, 64, paintGoalNetTexture, 'GoalNet', maxAnisotropy);
+            if (netTexture) {
+              netTexture.wrapS = THREE.RepeatWrapping;
+              netTexture.wrapT = THREE.RepeatWrapping;
+              netTexture.repeat.set(1, 1);
+              netTexture.needsUpdate = true;
+            }
+            goalNetMaterial = new THREE.MeshStandardMaterial({
+              color: 0xe9f0ea,
+              map: netTexture || null,
+              transparent: true,
+              opacity: 0.62,
+              roughness: 0.9,
+              metalness: 0,
+              side: THREE.DoubleSide,
+              depthWrite: false
+            });
+            goalNetMaterial.name = 'field:goal-net';
+          }
+          fieldGroup.add(buildGoal(THREE, f, 1, goalFrameMaterial, goalNetMaterial));
+          fieldGroup.add(buildGoal(THREE, f, -1, goalFrameMaterial, goalNetMaterial));
+        }
       }
       fieldLabels.push({ text: f.name, x: f.x, z: f.z });
     });
     scene.add(fieldGroup);
 
-    // ---- Plazas ----
+    // ---- Plazas: the three circular data plazas get a paved plaza texture + kerb ----
     var plazaGroup = new THREE.Group();
     plazaGroup.name = 'Plazas';
-    var plazaMaterial = new THREE.MeshStandardMaterial({ color: STYLE.plaza, roughness: 0.95, metalness: 0 });
+    var plazaMaterial = new THREE.MeshStandardMaterial({
+      color: STYLE.plaza,
+      roughness: 0.95,
+      metalness: 0,
+      polygonOffset: true,
+      polygonOffsetFactor: -3.5,
+      polygonOffsetUnits: -14
+    });
+    plazaMaterial.name = 'plaza:plain';
+    var plazaPavingMaterial = null;
+    var plazaSkirtMaterial = new THREE.MeshStandardMaterial({ color: M4_4_COLORS.skirtPlaza, roughness: 0.95, metalness: 0, side: THREE.DoubleSide });
+    plazaSkirtMaterial.name = 'plaza:skirt';
     data.plazas.forEach(function (p) {
       var pts = p.shape === 'circle'
         ? ellipsePoints(p.x, p.z, p.radius, p.radius, 0, 48)
         : rectPoints(p.x, p.z, p.width, p.depth, p.rotationY || 0);
-      var mesh = new THREE.Mesh(makeXZShapeGeometry(THREE, pts), plazaMaterial);
+      var plazaGeometry = makeXZShapeGeometry(THREE, pts);
+      var plazaSurfaceMaterial = plazaMaterial;
+      if (p.shape === 'circle') {
+        if (!plazaPavingMaterial) {
+          var plazaTexture = createCanvasTexture(THREE, 512, 512, paintPlazaTexture, 'PlazaPaving', maxAnisotropy);
+          plazaPavingMaterial = new THREE.MeshStandardMaterial(plazaTexture
+            ? { map: plazaTexture, roughness: 0.93, metalness: 0, polygonOffset: true, polygonOffsetFactor: -3.5, polygonOffsetUnits: -14 }
+            : { color: STYLE.plaza, roughness: 0.95, metalness: 0, polygonOffset: true, polygonOffsetFactor: -3.5, polygonOffsetUnits: -14 });
+          plazaPavingMaterial.name = 'plaza:paving';
+        }
+        normalizeFieldShapeUVs(plazaGeometry, p.x, p.z, p.radius, p.radius, 0);
+        plazaSurfaceMaterial = plazaPavingMaterial;
+      }
+      var mesh = new THREE.Mesh(plazaGeometry, plazaSurfaceMaterial);
       mesh.name = 'plaza:' + p.id;
-      mesh.position.y = 0.06;
+      mesh.position.y = PLAZA_SURFACE_Y;
       mesh.receiveShadow = true;
       plazaGroup.add(mesh);
+      if (p.shape === 'circle') {
+        var plazaSkirt = new THREE.Mesh(makeEllipseSkirtGeometry(THREE, p.x, p.z, p.radius, p.radius, 0, 48, PLAZA_SKIRT_TOP_Y), plazaSkirtMaterial);
+        plazaSkirt.name = 'plaza:' + p.id + ':edge';
+        plazaSkirt.receiveShadow = true;
+        plazaGroup.add(plazaSkirt);
+      }
     });
     scene.add(plazaGroup);
 
-    // ---- Roads: flat ribbon segments + round junction discs so bends stay continuous ----
+    // ---- Roads: continuous mitred ribbons + procedural curb overlay ----
     var roadGroup = new THREE.Group();
     roadGroup.name = 'RoadNetwork';
-    var roadMaterial = new THREE.MeshStandardMaterial({ color: STYLE.road, roughness: 0.95, metalness: 0 });
+    var roadTexture = createCanvasTexture(THREE, 256, 256, paintRoadTexture, 'RoadPavement', maxAnisotropy);
+    if (roadTexture) {
+      roadTexture.wrapS = THREE.ClampToEdgeWrapping;
+      roadTexture.wrapT = THREE.RepeatWrapping;
+      roadTexture.needsUpdate = true;
+    }
     var roadSegmentCount = 0;
     data.roads.forEach(function (road) {
-      var half = road.width / 2;
-      for (var i = 0; i < road.points.length - 1; i++) {
-        var a = road.points[i], b = road.points[i + 1];
-        var dx = b[0] - a[0], dz = b[1] - a[1];
-        var len = Math.hypot(dx, dz);
-        if (len < 1e-6) continue;
-        var nx = -dz / len, nz = dx / len;
-        var pts = [
-          [a[0] + nx * half, a[1] + nz * half],
-          [b[0] + nx * half, b[1] + nz * half],
-          [b[0] - nx * half, b[1] - nz * half],
-          [a[0] - nx * half, a[1] - nz * half]
-        ];
-        var mesh = new THREE.Mesh(makeXZShapeGeometry(THREE, pts), roadMaterial);
-        mesh.name = 'road:' + road.id + ':' + i;
-        mesh.position.y = 0.045;
-        mesh.receiveShadow = true;
-        mesh.userData = { roadId: road.id, walkable: true };
-        roadGroup.add(mesh);
-        roadSegmentCount++;
-      }
-      for (var v = 0; v < road.points.length; v++) {
-        var cap = new THREE.Mesh(makeXZShapeGeometry(THREE, ellipsePoints(road.points[v][0], road.points[v][1], half, half, 0, 20)), roadMaterial);
-        cap.name = 'roadcap:' + road.id + ':' + v;
-        cap.position.y = 0.046;
-        cap.receiveShadow = true;
-        roadGroup.add(cap);
-      }
+      var roadY = roadSurfaceY(road);
+      var priority = roadPriority(road);
+      var ribbonMaterial = new THREE.MeshStandardMaterial(roadTexture
+        ? { map: roadTexture, roughness: 0.95, metalness: 0 }
+        : { color: STYLE.road, roughness: 0.95, metalness: 0 });
+      ribbonMaterial.name = 'road:ribbon:' + road.id;
+      // Distinct heights plus a matching polygon offset keep crossing roads out
+      // of each other's depth range at overview distances; no cap/disc is drawn.
+      ribbonMaterial.polygonOffset = true;
+      ribbonMaterial.polygonOffsetFactor = -priority * 0.5;
+      ribbonMaterial.polygonOffsetUnits = -priority * 2;
+      var ribbon = new THREE.Mesh(makeRoadRibbonGeometry(THREE, road, roadY), ribbonMaterial);
+      ribbon.name = 'road:' + road.id;
+      ribbon.receiveShadow = true;
+      ribbon.userData = { roadId: road.id, walkable: true };
+      roadGroup.add(ribbon);
+      roadSegmentCount += road.points.length - 1;
     });
+    var curbOverlayBounds = roadOverlayBounds(data.roads);
+    var curbOverlayTexture = createCanvasTexture(THREE, ROAD_CURB_OVERLAY_WIDTH, ROAD_CURB_OVERLAY_HEIGHT, function (ctx, W, H) {
+      paintRoadCurbOverlayTexture(ctx, W, H, data.roads, curbOverlayBounds);
+    }, 'RoadCurbOverlay', maxAnisotropy);
+    if (curbOverlayTexture) {
+      var curbOverlayMaterial = new THREE.MeshStandardMaterial({
+        map: curbOverlayTexture,
+        transparent: true,
+        opacity: 1,
+        alphaTest: 0.02,
+        depthWrite: false,
+        roughness: 0.93,
+        metalness: 0,
+        polygonOffset: true,
+        polygonOffsetFactor: -2.5,
+        polygonOffsetUnits: -10
+      });
+      curbOverlayMaterial.name = 'road:curb-overlay';
+      var curbOverlay = new THREE.Mesh(makeRoadCurbOverlayGeometry(THREE, curbOverlayBounds, ROAD_CURB_OVERLAY_Y), curbOverlayMaterial);
+      curbOverlay.name = 'road-curbs';
+      curbOverlay.renderOrder = -1;
+      curbOverlay.receiveShadow = true;
+      curbOverlay.userData = {
+        kind: 'road-curb-overlay',
+        decorative: true,
+        bounds: curbOverlayBounds,
+        resolution: [ROAD_CURB_OVERLAY_WIDTH, ROAD_CURB_OVERLAY_HEIGHT]
+      };
+      roadGroup.add(curbOverlay);
+    }
+    roadGroup.userData = {
+      surfaceBaseY: ROAD_SURFACE_BASE_Y,
+      surfaceYStep: ROAD_SURFACE_Y_STEP,
+      curbOverlayY: ROAD_CURB_OVERLAY_Y,
+      curbOverlayResolution: [ROAD_CURB_OVERLAY_WIDTH, ROAD_CURB_OVERLAY_HEIGHT],
+      plazaSurfaceY: PLAZA_SURFACE_Y
+    };
     scene.add(roadGroup);
 
     // ---- Buildings: original grey-box volumes, now with procedural low-poly facades ----
@@ -1223,9 +2532,6 @@
     });
     var facadeMaterialCache = {};
     var roofMaterialCache = {};
-    var maxAnisotropy = renderer.capabilities && typeof renderer.capabilities.getMaxAnisotropy === 'function'
-      ? Math.min(4, renderer.capabilities.getMaxAnisotropy())
-      : 4;
     var buildingBottomMaterial = new THREE.MeshStandardMaterial({ color: 0x343a3c, roughness: 0.95, metalness: 0 });
     buildingBottomMaterial.name = 'building:bottom';
     var buildingMeshes = {};
@@ -1375,6 +2681,19 @@
         var b = chestBeacons[i];
         b.mesh.rotation.y += deltaSeconds * 0.9;
         b.mesh.position.y = b.baseY + Math.sin(elapsedSeconds * 2.2 + b.phase) * 0.28;
+      }
+      if (waterRippleTexture || waterRippleTexture2) {
+        var waterDt = typeof deltaSeconds === 'number' && isFinite(deltaSeconds) ? Math.max(0, deltaSeconds) : 0;
+        if (waterRippleTexture) {
+          waterRippleTexture.offset.x = wrapWaterUV(waterRippleTexture.offset.x + waterDt * WATER_RIPPLE_UV_SPEED_X);
+          waterRippleTexture.offset.y = wrapWaterUV(waterRippleTexture.offset.y + waterDt * WATER_RIPPLE_UV_SPEED_Z);
+        }
+        if (waterRippleTexture2) {
+          waterRippleTexture2.offset.x = wrapWaterUV(waterRippleTexture2.offset.x + waterDt * WATER_RIPPLE_UV_SPEED2_X);
+          waterRippleTexture2.offset.y = wrapWaterUV(waterRippleTexture2.offset.y + waterDt * WATER_RIPPLE_UV_SPEED2_Z);
+        }
+        // Texture.offset feeds the per-frame texture matrix, so changing it does
+        // not require texImage2D re-upload (needsUpdate stays false after creation).
       }
     }
 
