@@ -1,8 +1,10 @@
 /*
  * src/ui.js — M2-3 NPC interaction prompt + two-tier chest-location dialogue UI,
- * plus M3-1 treasure prompt and the M3-2 puzzle overlay / answer validation.
+ * plus M3-1 treasure prompt, M3-2 puzzle overlay / answer validation and
+ * M3-3 opening story / persistent HUD / reward cards / Game Over / local save.
  *
- * Classic same-origin script (no imports, fetch, external assets or libraries).
+ * Classic same-origin script (no imports, fetch, external libraries or network
+ * resources; only the bundled same-origin assets/bgm.mp3 is used as audio).
  * Loaded by the small bridge at the end of data/campus.js because index.html and
  * src/main.js are outside this Issue's file set. Auto-mounts as the
  * "npcInteraction" module once the player + npc modules are running.
@@ -22,7 +24,7 @@
  *   { count, interactionRadius, getHintLevel(id), getState(), resetHints(),
  *     update(deltaSeconds, elapsedSeconds), dispose() }
  *
- * M3-1 / M3-2 additions (only src/ui.js + src/treasure.js are in scope):
+ * M3-1 / M3-2 / M3-3 additions (only src/ui.js + src/treasure.js are in scope):
  *   - At the bottom of this file load data/puzzles.js + src/treasure.js as
  *     same-origin classic scripts, then mount the "treasureInteraction" module
  *     after the "treasure" module is running.
@@ -35,14 +37,34 @@
  *     lower-case) and compared with both puzzle.acceptedAnswers and puzzle.answer.
  *     Empty/whitespace input is rejected without touching progress. A wrong answer
  *     shows puzzle.feedback.wrong and leaves progress untouched for retry.
- *     A correct answer calls context.treasures.openChest(id) exactly once, closes
- *     the modal immediately and shows a transient fragment/progress toast.
+ *     A correct answer calls context.treasures.openChest(id) exactly once and
+ *     closes the puzzle modal immediately; the subscribed 'opened' event then
+ *     updates the HUD/save and opens the stage reward card (or, at 5/5, Game Over).
  *   - NPC prompt and treasure prompt are mutually exclusive: while an
  *     unopened chest is in range (or the puzzle modal is open), the NPC
  *     prompt yields so E never opens two things at once.
  *
+ * M3-3 flow:
+ *   - No saved run -> 3-page opening story (next/prev/skip); the run clock starts
+ *     after the opening. A saved partial run skips the opening and restores HUD.
+ *   - Every correct answer shows its stage reward card (story text + fragment);
+ *     "继续探索"/Esc closes it. 5/5 opens the ending + Game Over summary:
+ *     completion, total time, accuracy, fragment list, restart buttons, confetti.
+ *   - localStorage key SAVE_STORAGE_KEY stores { version, started, opened,
+ *     elapsedSeconds, attempts }; a refresh restores opened chests, HUD, timer
+ *     and attempts. Malformed/blocked storage is ignored without throwing.
+ *   - "重新开始"/R and "重置进度" restore spawn, clear hints/chests/progress/save,
+ *     close every overlay and replay the opening story without a page refresh.
+ *   - Audio: assets/bgm.mp3 loops at a moderate default volume (0.25), starts only
+ *     after the first click/keydown, ducks while a story/puzzle/reward/Game Over
+ *     overlay is open, and has explicit mute + volume controls. Mute/volume
+ *     preferences persist under AUDIO_STORAGE_KEY. Correct answers, chest opens
+ *     and Game Over play short synthesized Web Audio cues (no sound files needed);
+ *     mute also disables those cues.
+ *
  * Runtime handle exposed on context.treasureInteraction:
- *   { getState(), isModalOpen(), refreshPrompt(), update(), dispose() }
+ *   { getState(), isModalOpen(), isBlockingOverlay(), refreshPrompt(),
+ *     openPuzzle(), closePuzzle(), restart(), update(), dispose() }
  */
 (function (global) {
   'use strict';
@@ -51,6 +73,24 @@
     defaultInteractionRadius: 3.2,
     defaultSwitchMargin: 0.35
   });
+  var SAVE_STORAGE_KEY = 'campus-treasure:progress:v1';
+  var AUDIO_STORAGE_KEY = 'campus-treasure:audio:v1';
+  var AUDIO_DEFAULT_VOLUME = 0.25;
+  var AUDIO_DUCK_FACTOR = 0.28;
+  var AUDIO_VOLUME_STEP = 0.05;
+
+  function formatDuration(totalSeconds) {
+    var seconds = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+    var minutes = Math.floor(seconds / 60);
+    seconds %= 60;
+    var pad = function (value) { return value < 10 ? '0' + value : String(value); };
+    if (minutes >= 60) {
+      var hours = Math.floor(minutes / 60);
+      minutes %= 60;
+      return hours + ':' + pad(minutes) + ':' + pad(seconds);
+    }
+    return pad(minutes) + ':' + pad(seconds);
+  }
 
   var STYLE = [
     '.campus-npc-prompt {',
@@ -120,7 +160,7 @@
     '  display: flex;',
     '  align-items: center;',
     '  justify-content: center;',
-    '  padding: 24px;',
+    '  padding: 24px 24px 76px;',
     '  background: radial-gradient(circle at 50% 45%, rgba(7, 27, 32, 0.45), rgba(2, 9, 14, 0.74));',
     '  -webkit-backdrop-filter: blur(5px);',
     '  backdrop-filter: blur(5px);',
@@ -129,7 +169,7 @@
     '.campus-npc-dialog__card {',
     '  position: relative;',
     '  width: min(580px, 100%);',
-    '  max-height: calc(100vh - 48px);',
+    '  max-height: calc(100vh - 100px);',
     '  overflow: auto;',
     '  padding: 30px 32px 24px;',
     '  border: 1px solid rgba(247, 216, 139, 0.34);',
@@ -310,9 +350,9 @@
     '    font-size: 12.5px;',
     '  }',
     '  .campus-npc-prompt__tap { display: none; }',
-    '  .campus-npc-dialog { padding: 12px; }',
+    '  .campus-npc-dialog { padding: 12px 12px 64px; }',
     '  .campus-npc-dialog__card {',
-    '    max-height: calc(100vh - 24px);',
+    '    max-height: calc(100vh - 76px);',
     '    padding: 24px 20px 18px;',
     '    border-radius: 18px;',
     '  }',
@@ -352,7 +392,7 @@
     '  display: flex;',
     '  align-items: center;',
     '  justify-content: center;',
-    '  padding: 24px;',
+    '  padding: 24px 24px 76px;',
     '  background: radial-gradient(circle at 50% 42%, rgba(8, 30, 35, 0.52), rgba(2, 9, 14, 0.83));',
     '  -webkit-backdrop-filter: blur(6px);',
     '  backdrop-filter: blur(6px);',
@@ -362,7 +402,7 @@
     '.campus-puzzle__card {',
     '  position: relative;',
     '  width: min(660px, 100%);',
-    '  max-height: calc(100vh - 48px);',
+    '  max-height: calc(100vh - 100px);',
     '  overflow: auto;',
     '  padding: 30px 32px 24px;',
     '  border: 1px solid rgba(247, 216, 139, 0.38);',
@@ -705,9 +745,9 @@
     '.campus-puzzle__hint-button:focus-visible,',
     '.campus-puzzle__option:focus-visible { outline: 2px solid #8fe3c2; outline-offset: 3px; }',
     '@media (max-width: 560px) {',
-    '  .campus-puzzle { padding: 10px; }',
+    '  .campus-puzzle { padding: 10px 10px 64px; }',
     '  .campus-puzzle__card {',
-    '    max-height: calc(100vh - 20px);',
+    '    max-height: calc(100vh - 74px);',
     '    padding: 23px 16px 17px;',
     '    border-radius: 18px;',
     '  }',
@@ -726,6 +766,159 @@
     '@media (prefers-reduced-motion: reduce) {',
     '  .campus-puzzle__card { animation: none; }',
     '  .campus-puzzle__input, .campus-puzzle__submit, .campus-puzzle__x { transition: none; }',
+    '}'
+  ].join('\n');
+
+  /* --------------------------------------------- M3-3 HUD / story / ending */
+
+  var PROGRESS_STYLE = [
+    '.campus-hud {',
+    '  position: absolute;',
+    '  top: 20px;',
+    '  left: 20px;',
+    '  z-index: 7;',
+    '  width: min(268px, calc(100vw - 32px));',
+    '  padding: 12px 14px 11px;',
+    '  border: 1px solid rgba(247, 216, 139, 0.28);',
+    '  border-radius: 16px;',
+    '  background: linear-gradient(155deg, rgba(8, 29, 36, 0.88), rgba(5, 18, 25, 0.92));',
+    '  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.05);',
+    '  -webkit-backdrop-filter: blur(8px);',
+    '  backdrop-filter: blur(8px);',
+    '  color: #edf7f2;',
+    '  pointer-events: none;',
+    '}',
+    '.campus-hud__kicker { margin: 0 0 1px; color: #f7d88b; font-size: 10.5px; font-weight: 700; letter-spacing: .18em; }',
+    '.campus-hud__progress { margin: 0; color: #fffaf0; font-family: "STZhongsong", "Songti SC", "SimSun", Georgia, serif; font-size: 22px; font-weight: 700; line-height: 1.35; letter-spacing: .04em; white-space: nowrap; }',
+    '.campus-hud__objective { margin: 4px 0 0; color: #c8e0d9; font-size: 12px; line-height: 1.55; }',
+    '.campus-hud__keys { margin: 4px 0 0; color: #8eaca5; font-size: 10.3px; line-height: 1.55; }',
+    '.campus-hud__audio { position: fixed; right: 16px; bottom: 18px; z-index: 90; display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 5px 6px; max-width: calc(100vw - 20px); margin: 0; padding: 5px 9px; border: 1px solid rgba(247, 216, 139, 0.26); border-radius: 999px; background: rgba(5, 18, 25, 0.88); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.05); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); color: #edf7f2; pointer-events: auto; }',
+    '.campus-hud__audio-button { padding: 3px 8px; border: 1px solid rgba(143, 227, 194, 0.28); border-radius: 999px; background: rgba(143, 227, 194, 0.07); color: #c7e8de; font: inherit; font-size: 10.5px; line-height: 1.5; white-space: nowrap; cursor: pointer; -webkit-appearance: none; appearance: none; }',
+    '.campus-hud__audio-button:hover { border-color: rgba(247, 216, 139, 0.7); color: #fff2cf; }',
+    '.campus-hud__audio-button:focus-visible { outline: 2px solid #8fe3c2; outline-offset: 2px; }',
+    '.campus-hud__audio-button[aria-pressed="true"] { border-color: rgba(255, 179, 157, 0.65); background: rgba(255, 179, 157, 0.1); color: #ffd2c6; }',
+    '.campus-hud__volume-value { min-width: 29px; color: #9fb9b3; font-size: 10.5px; line-height: 1.5; font-variant-numeric: tabular-nums; text-align: right; }',
+    '.campus-bgm { display: none !important; }',
+    '.campus-hud__reset { pointer-events: auto; margin-top: 6px; padding: 3px 10px; border: 1px solid rgba(182, 225, 212, .26); border-radius: 999px; background: rgba(255, 255, 255, .03); color: #a9c7bf; font: inherit; font-size: 10.5px; cursor: pointer; }',
+    '.campus-hud__reset:hover { border-color: rgba(255, 179, 157, .65); color: #ffd2c6; }',
+    '.campus-hud__reset:focus-visible { outline: 2px solid #8fe3c2; outline-offset: 2px; }',
+    '@media (max-width: 1350px) { .campus-hud { top: 132px; left: 16px; } }',
+    '@media (max-width: 560px) {',
+    '  .campus-hud { top: 100px; left: 10px; width: min(235px, calc(100vw - 20px)); padding: 9px 11px; border-radius: 14px; }',
+    '  .campus-hud__progress { font-size: 19px; }',
+    '  .campus-hud__objective { font-size: 11.3px; }',
+    '  .campus-hud__keys { font-size: 9.5px; }',
+    '  .campus-hud__audio { right: 10px; bottom: 10px; padding: 4px 7px; gap: 4px 5px; }',
+    '  .campus-hud__audio-button { padding: 3px 7px; font-size: 10px; }',
+    '}',
+    '.campus-screen {',
+    '  position: absolute;',
+    '  inset: 0;',
+    '  z-index: 60;',
+    '  display: flex;',
+    '  align-items: center;',
+    '  justify-content: center;',
+    '  padding: 24px 24px 76px;',
+    '  background: radial-gradient(circle at 50% 42%, rgba(8, 30, 35, 0.72), rgba(2, 9, 14, 0.93));',
+    '  -webkit-backdrop-filter: blur(7px);',
+    '  backdrop-filter: blur(7px);',
+    '}',
+    '.campus-screen[hidden] { display: none !important; }',
+    '.campus-screen__card {',
+    '  position: relative;',
+    '  z-index: 1;',
+    '  width: min(620px, 100%);',
+    '  max-height: calc(100vh - 100px);',
+    '  overflow: auto;',
+    '  padding: 30px 32px 26px;',
+    '  border: 1px solid rgba(247, 216, 139, 0.36);',
+    '  border-radius: 24px;',
+    '  background: linear-gradient(155deg, rgba(17, 49, 50, 0.985) 0%, rgba(8, 26, 32, 0.99) 58%, rgba(6, 19, 25, 0.995) 100%);',
+    '  box-shadow: 0 32px 90px rgba(0, 0, 0, 0.58), inset 0 1px 0 rgba(255, 255, 255, 0.1);',
+    '  color: #f1f7f5;',
+    '  text-align: left;',
+    '  outline: none;',
+    '  animation: campus-npc-dialog-in 0.22s ease-out both;',
+    '}',
+    '.campus-screen__card--wide { width: min(830px, 100%); }',
+    '.campus-screen__kicker { margin: 0 0 7px; color: #f7d88b; font-size: 11px; font-weight: 700; letter-spacing: .18em; }',
+    '.campus-screen__title { margin: 0; padding-right: 8px; color: #fffaf0; font-family: "STZhongsong", "Songti SC", "SimSun", "Noto Serif SC", serif; font-size: clamp(26px, 4.4vw, 36px); font-weight: 700; line-height: 1.25; letter-spacing: .06em; }',
+    '.campus-screen__primary {',
+    '  padding: 10px 20px;',
+    '  border: 1px solid rgba(247, 216, 139, 0.55);',
+    '  border-radius: 999px;',
+    '  background: rgba(247, 216, 139, 0.13);',
+    '  color: #fff0c4;',
+    '  font: inherit;',
+    '  font-size: 13.5px;',
+    '  font-weight: 600;',
+    '  letter-spacing: 0.04em;',
+    '  cursor: pointer;',
+    '  -webkit-appearance: none;',
+    '  appearance: none;',
+    '}',
+    '.campus-screen__primary:hover { border-color: rgba(247, 216, 139, 0.9); background: rgba(247, 216, 139, 0.22); }',
+    '.campus-screen__primary:disabled { opacity: 0.45; cursor: default; }',
+    '.campus-screen__ghost { padding: 9px 17px; border: 1px solid rgba(182, 225, 212, 0.3); border-radius: 999px; background: rgba(255, 255, 255, 0.035); color: #cfe5de; font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; -webkit-appearance: none; appearance: none; }',
+    '.campus-screen__ghost:hover { border-color: rgba(247, 216, 139, 0.7); color: #fff2cf; }',
+    '.campus-screen__ghost:disabled { opacity: 0.4; cursor: default; }',
+    '.campus-screen__primary:focus-visible, .campus-screen__ghost:focus-visible { outline: 2px solid #8fe3c2; outline-offset: 3px; }',
+    '.campus-opening__page-title { margin: 18px 0 4px; color: #f4d58a; font-size: 14px; font-weight: 700; letter-spacing: 0.08em; }',
+    '.campus-opening__text { margin: 0; color: #e6f0ec; font-size: 15.5px; line-height: 2; white-space: pre-line; overflow-wrap: anywhere; }',
+    '.campus-opening__actions { display: flex; flex-wrap: wrap; gap: 12px 16px; align-items: center; justify-content: space-between; margin-top: 24px; }',
+    '.campus-opening__buttons { display: flex; flex-wrap: wrap; gap: 8px; }',
+    '.campus-opening__progress { color: #9fb9b3; font-size: 12.5px; letter-spacing: 0.08em; }',
+    '.campus-reward__card { width: min(590px, 100%); }',
+    '.campus-reward__fragment { display: inline-flex; align-items: center; margin: 0 0 8px; padding: 4px 12px; border: 1px solid rgba(247, 216, 139, 0.36); border-radius: 999px; background: rgba(247, 216, 139, 0.08); color: #f7d88b; font-size: 12px; font-weight: 600; letter-spacing: 0.05em; }',
+    '.campus-reward__feedback { margin: 10px 0 0; color: #cfe7df; font-size: 13.5px; line-height: 1.8; }',
+    '.campus-reward__text { margin: 14px 0 0; padding: 16px 18px 17px; border-left: 3px solid rgba(247, 216, 139, 0.68); border-radius: 3px 14px 14px 3px; background: rgba(247, 216, 139, 0.06); color: #edf6f1; font-size: 15px; line-height: 1.95; white-space: pre-line; overflow-wrap: anywhere; }',
+    '.campus-reward__progress { margin: 12px 0 0; color: #9fb9b3; font-size: 12.5px; letter-spacing: 0.05em; }',
+    '.campus-reward__continue { display: block; width: 100%; margin-top: 18px; border-radius: 12px; padding: 11px 18px; }',
+    '.campus-gameover { overflow: hidden; z-index: 65; }',
+    '.campus-gameover__card { width: min(830px, 100%); }',
+    '.campus-gameover__title { font-size: clamp(30px, 5vw, 44px); }',
+    '.campus-gameover__ending { margin: 10px 0 0; color: #e6f1ec; font-size: 14.5px; line-height: 1.95; }',
+    '.campus-gameover__final-stage { margin: 12px 0 0; padding: 11px 14px; border-left: 2px solid rgba(247, 216, 139, 0.58); border-radius: 3px 10px 10px 3px; background: rgba(247, 216, 139, 0.05); color: #d6e6e0; font-size: 13px; line-height: 1.8; white-space: pre-line; }',
+    '.campus-gameover__stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin: 16px 0 0; padding: 0; list-style: none; }',
+    '.campus-gameover__stat { padding: 9px 12px 10px; border: 1px solid rgba(182, 225, 212, 0.16); border-radius: 12px; background: rgba(3, 15, 20, 0.34); }',
+    '.campus-gameover__stat-label { margin: 0 0 2px; color: #9fb9b3; font-size: 10.5px; letter-spacing: 0.08em; }',
+    '.campus-gameover__stat-value { margin: 0; color: #fff6d9; font-size: 21px; font-weight: 700; line-height: 1.35; font-variant-numeric: tabular-nums; white-space: nowrap; }',
+    '.campus-gameover__fragments-title { margin: 16px 0 8px; color: #f7d88b; font-size: 11.5px; font-weight: 700; letter-spacing: 0.12em; }',
+    '.campus-final-fragments { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; margin: 0; padding: 0; list-style: none; }',
+    '.campus-final-fragment { padding: 8px 9px 9px; border: 1px solid rgba(247, 216, 139, 0.24); border-radius: 11px; background: rgba(247, 216, 139, 0.06); color: #fff1cc; font-size: 13px; font-weight: 600; text-align: center; }',
+    '.campus-final-fragment span { display: block; margin-top: 1px; color: #9cc9bb; font-size: 10.5px; font-weight: 400; }',
+    '.campus-gameover__attempts { margin: 10px 0 0; color: #9fb9b3; font-size: 11.5px; line-height: 1.6; }',
+    '.campus-gameover__actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 10px; margin-top: 16px; }',
+    '.campus-gameover__hint { margin: 10px 0 0; color: #8daba4; font-size: 11.5px; text-align: right; }',
+    '.campus-gameover__hint kbd { display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 20px; padding: 0 6px; border: 1px solid rgba(143, 227, 194, 0.3); border-radius: 5px; background: rgba(143, 227, 194, 0.09); color: #e6fff8; font: 600 10.5px/1 "Cascadia Mono", Consolas, monospace; }',
+    '.campus-confetti { position: absolute; inset: 0; z-index: 0; overflow: hidden; pointer-events: none; }',
+    '.campus-confetti__piece { position: absolute; top: -12vh; width: 9px; height: 15px; border-radius: 2px; opacity: 0.9; animation-name: campus-confetti-fall; animation-timing-function: linear; animation-iteration-count: infinite; }',
+    '@keyframes campus-confetti-fall {',
+    '  0% { transform: translate3d(0, -12vh, 0) rotate(0deg); opacity: 0; }',
+    '  8% { opacity: 0.95; }',
+    '  100% { transform: translate3d(var(--campus-confetti-drift, 0px), 114vh, 0) rotate(740deg); opacity: 0.85; }',
+    '}',
+    '@media (max-width: 900px) { .campus-final-fragments { grid-template-columns: repeat(3, minmax(0, 1fr)); } }',
+    '@media (max-width: 700px) { .campus-gameover__stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }',
+    '@media (max-width: 560px) {',
+    '  .campus-screen { padding: 10px 10px 64px; }',
+    '  .campus-screen__card { max-height: calc(100vh - 74px); padding: 23px 17px 18px; border-radius: 19px; }',
+    '  .campus-screen__title { font-size: 26px; }',
+    '  .campus-opening__text, .campus-reward__text, .campus-gameover__ending { font-size: 13.8px; line-height: 1.85; }',
+    '  .campus-opening__actions { align-items: flex-start; flex-direction: column; }',
+    '  .campus-opening__buttons { width: 100%; }',
+    '  .campus-opening__buttons .campus-screen__primary { flex: 1; }',
+    '  .campus-gameover__title { font-size: 31px; }',
+    '  .campus-gameover__stat-value { font-size: 19px; }',
+    '  .campus-final-fragments { grid-template-columns: repeat(2, minmax(0, 1fr)); }',
+    '  .campus-gameover__actions { justify-content: stretch; }',
+    '  .campus-gameover__actions button { flex: 1; }',
+    '  .campus-gameover__hint { text-align: left; }',
+    '}',
+    '@media (prefers-reduced-motion: reduce) {',
+    '  .campus-screen__card { animation: none; }',
+    '  .campus-confetti { display: none; }',
+    '  .campus-screen__primary, .campus-screen__ghost { transition: none; }',
     '}'
   ].join('\n');
 
@@ -928,7 +1121,7 @@
     function treasureOwnsPrompt() {
       var interaction = context.treasureInteraction;
       if (!interaction || typeof interaction.isModalOpen !== 'function') return false;
-      if (interaction.isModalOpen()) return true;
+      if (typeof interaction.isBlockingOverlay === 'function' ? interaction.isBlockingOverlay() : interaction.isModalOpen()) return true;
       var treasure = context.treasures;
       if (!treasure || typeof treasure.getNearestInteractable !== 'function' ||
           !player.position || !isFinite(player.position.x) || !isFinite(player.position.z)) return false;
@@ -1195,13 +1388,180 @@
 
   /* ------------------------------------------ M3-1 chest prompt + puzzle UI */
 
+  function buildProgressDom(doc, mount) {
+    var hud = doc.createElement('aside');
+    hud.id = 'campus-hud';
+    hud.className = 'campus-hud';
+    hud.setAttribute('aria-label', '星图收集进度');
+    hud.innerHTML = [
+      '<p class="campus-hud__kicker">✦ 星图社 · 进度</p>',
+      '<p id="campus-hud-progress" class="campus-hud__progress" aria-live="polite">已收集 0 / 5</p>',
+      '<p id="campus-hud-objective" class="campus-hud__objective"></p>',
+      '<p class="campus-hud__keys">WASD 移动 · E 交谈/调查 · Enter 提交 · Esc 关闭</p>',
+      '<button type="button" id="campus-hud-reset" class="campus-hud__reset">重置进度</button>'
+    ].join('\n');
+
+    var opening = doc.createElement('div');
+    opening.id = 'campus-opening';
+    opening.className = 'campus-screen campus-opening';
+    opening.hidden = true;
+    opening.innerHTML = [
+      '<div class="campus-screen__card campus-opening__card" role="dialog" aria-modal="true" aria-labelledby="campus-opening-title" aria-describedby="campus-opening-text" tabindex="-1">',
+      '  <p class="campus-screen__kicker">✦ 开场剧情 · 星图社的邀请</p>',
+      '  <h2 id="campus-opening-title" class="campus-screen__title"></h2>',
+      '  <p id="campus-opening-page-title" class="campus-opening__page-title"></p>',
+      '  <p id="campus-opening-text" class="campus-opening__text"></p>',
+      '  <div class="campus-opening__actions">',
+      '    <span id="campus-opening-progress" class="campus-opening__progress"></span>',
+      '    <div class="campus-opening__buttons">',
+      '      <button type="button" id="campus-opening-skip" class="campus-screen__ghost">跳过开场</button>',
+      '      <button type="button" id="campus-opening-prev" class="campus-screen__ghost">上一页</button>',
+      '      <button type="button" id="campus-opening-next" class="campus-screen__primary">下一页</button>',
+      '    </div>',
+      '  </div>',
+      '</div>'
+    ].join('\n');
+
+    var reward = doc.createElement('div');
+    reward.id = 'campus-reward';
+    reward.className = 'campus-screen campus-reward';
+    reward.hidden = true;
+    reward.innerHTML = [
+      '<div class="campus-screen__card campus-reward__card" role="dialog" aria-modal="true" aria-labelledby="campus-reward-title" aria-describedby="campus-reward-text" tabindex="-1">',
+      '  <p class="campus-screen__kicker">✦ 开箱剧情 · 星图碎片</p>',
+      '  <span id="campus-reward-fragment" class="campus-reward__fragment"></span>',
+      '  <h2 id="campus-reward-title" class="campus-screen__title"></h2>',
+      '  <p id="campus-reward-feedback" class="campus-reward__feedback"></p>',
+      '  <p id="campus-reward-text" class="campus-reward__text"></p>',
+      '  <p id="campus-reward-progress" class="campus-reward__progress"></p>',
+      '  <button type="button" id="campus-reward-continue" class="campus-screen__primary campus-reward__continue">继续探索</button>',
+      '</div>'
+    ].join('\n');
+
+    var gameover = doc.createElement('div');
+    gameover.id = 'campus-gameover';
+    gameover.className = 'campus-screen campus-gameover';
+    gameover.hidden = true;
+    gameover.innerHTML = [
+      '<div id="campus-confetti" class="campus-confetti" aria-hidden="true"></div>',
+      '<div class="campus-screen__card campus-screen__card--wide campus-gameover__card" role="dialog" aria-modal="true" aria-labelledby="campus-gameover-title" aria-describedby="campus-gameover-ending" tabindex="-1">',
+      '  <p class="campus-screen__kicker">✦ ENDING · 通关结算</p>',
+      '  <h2 id="campus-gameover-title" class="campus-screen__title campus-gameover__title"></h2>',
+      '  <p id="campus-gameover-ending" class="campus-gameover__ending"></p>',
+      '  <p id="campus-gameover-final-stage" class="campus-gameover__final-stage"></p>',
+      '  <ul class="campus-gameover__stats" aria-label="通关统计">',
+      '    <li class="campus-gameover__stat"><p class="campus-gameover__stat-label">收集进度</p><p id="campus-final-progress" class="campus-gameover__stat-value">5 / 5</p></li>',
+      '    <li class="campus-gameover__stat"><p class="campus-gameover__stat-label">总用时</p><p id="campus-final-time" class="campus-gameover__stat-value">00:00</p></li>',
+      '    <li class="campus-gameover__stat"><p class="campus-gameover__stat-label">正确率</p><p id="campus-final-accuracy" class="campus-gameover__stat-value">100%</p></li>',
+      '    <li class="campus-gameover__stat"><p class="campus-gameover__stat-label">星图碎片</p><p id="campus-final-fragments" class="campus-gameover__stat-value">5 / 5</p></li>',
+      '  </ul>',
+      '  <h3 class="campus-gameover__fragments-title">✦ 星图碎片 / 道具</h3>',
+      '  <ul id="campus-final-fragment-list" class="campus-final-fragments"></ul>',
+      '  <p id="campus-final-attempts" class="campus-gameover__attempts"></p>',
+      '  <div class="campus-gameover__actions">',
+      '    <button type="button" id="campus-gameover-reset" class="campus-screen__ghost">重置进度</button>',
+      '    <button type="button" id="campus-restart" class="campus-screen__primary">重新开始</button>',
+      '  </div>',
+      '  <p class="campus-gameover__hint">按 <kbd>R</kbd> 也可以重新开始</p>',
+      '</div>'
+    ].join('\n');
+
+    var audioControls = doc.createElement('div');
+    audioControls.id = 'campus-audio-controls';
+    audioControls.className = 'campus-hud__audio';
+    audioControls.setAttribute('role', 'group');
+    audioControls.setAttribute('aria-label', '背景音乐控制');
+    audioControls.innerHTML = [
+      '<button type="button" id="campus-mute-button" class="campus-hud__audio-button" aria-pressed="false" title="静音背景音乐与音效">静音</button>',
+      '<button type="button" id="campus-volume-down" class="campus-hud__audio-button" aria-label="降低背景音乐音量">音量 −</button>',
+      '<button type="button" id="campus-volume-up" class="campus-hud__audio-button" aria-label="提高背景音乐音量">音量 ＋</button>',
+      '<span id="campus-volume-value" class="campus-hud__volume-value">25%</span>'
+    ].join('\n');
+
+    var audio = doc.createElement('audio');
+    audio.id = 'campus-bgm';
+    audio.className = 'campus-bgm';
+    audio.hidden = true;
+    audio.preload = 'auto';
+    audio.loop = true;
+    audio.setAttribute('playsinline', '');
+    audio.setAttribute('aria-hidden', 'true');
+    var audioBase = doc.baseURI || (doc.defaultView && doc.defaultView.location ? doc.defaultView.location.href : 'http://127.0.0.1/');
+    audio.src = new URL('assets/bgm.mp3', audioBase).href;
+
+    mount.appendChild(hud);
+    mount.appendChild(audioControls);
+    mount.appendChild(audio);
+    mount.appendChild(opening);
+    mount.appendChild(reward);
+    mount.appendChild(gameover);
+
+    var confetti = gameover.querySelector('#campus-confetti');
+    if (confetti) {
+      var colors = ['#f7d88b', '#8fe3c2', '#ffb39d', '#b9a7ff', '#f6e7b2'];
+      for (var ci = 0; ci < 44; ci++) {
+        var piece = doc.createElement('span');
+        piece.className = 'campus-confetti__piece';
+        piece.style.left = (((ci * 37) % 100) + 0.3).toFixed(2) + '%';
+        piece.style.background = colors[ci % colors.length];
+        piece.style.width = (6 + (ci % 4) * 2) + 'px';
+        piece.style.height = (11 + (ci % 5) * 2) + 'px';
+        piece.style.animationDelay = (-0.4 - (ci % 9) * 0.37).toFixed(2) + 's';
+        piece.style.animationDuration = (2.9 + (ci % 6) * 0.42).toFixed(2) + 's';
+        piece.style.setProperty('--campus-confetti-drift', ((ci % 2 ? 1 : -1) * (18 + (ci * 13) % 74)) + 'px');
+        confetti.appendChild(piece);
+      }
+    }
+
+    return {
+      hud: hud,
+      hudProgress: doc.getElementById('campus-hud-progress'),
+      hudObjective: doc.getElementById('campus-hud-objective'),
+      hudReset: doc.getElementById('campus-hud-reset'),
+      muteButton: doc.getElementById('campus-mute-button'),
+      volumeDown: doc.getElementById('campus-volume-down'),
+      volumeUp: doc.getElementById('campus-volume-up'),
+      volumeValue: doc.getElementById('campus-volume-value'),
+      audioControls: audioControls,
+      audio: audio,
+      opening: opening,
+      openingTitle: doc.getElementById('campus-opening-title'),
+      openingPageTitle: doc.getElementById('campus-opening-page-title'),
+      openingText: doc.getElementById('campus-opening-text'),
+      openingProgress: doc.getElementById('campus-opening-progress'),
+      openingPrev: doc.getElementById('campus-opening-prev'),
+      openingNext: doc.getElementById('campus-opening-next'),
+      openingSkip: doc.getElementById('campus-opening-skip'),
+      reward: reward,
+      rewardFragment: doc.getElementById('campus-reward-fragment'),
+      rewardTitle: doc.getElementById('campus-reward-title'),
+      rewardFeedback: doc.getElementById('campus-reward-feedback'),
+      rewardText: doc.getElementById('campus-reward-text'),
+      rewardProgress: doc.getElementById('campus-reward-progress'),
+      rewardContinue: doc.getElementById('campus-reward-continue'),
+      gameOver: gameover,
+      gameOverTitle: doc.getElementById('campus-gameover-title'),
+      gameOverEnding: doc.getElementById('campus-gameover-ending'),
+      gameOverFinalStage: doc.getElementById('campus-gameover-final-stage'),
+      finalProgress: doc.getElementById('campus-final-progress'),
+      finalTime: doc.getElementById('campus-final-time'),
+      finalAccuracy: doc.getElementById('campus-final-accuracy'),
+      finalFragments: doc.getElementById('campus-final-fragments'),
+      finalFragmentList: doc.getElementById('campus-final-fragment-list'),
+      finalAttempts: doc.getElementById('campus-final-attempts'),
+      restartButton: doc.getElementById('campus-restart'),
+      gameOverReset: doc.getElementById('campus-gameover-reset'),
+      confetti: confetti
+    };
+  }
+
   function buildTreasureDom(doc) {
     var mount = doc.getElementById('app') || doc.body;
     if (!mount) throw new Error('宝箱交互界面缺少可挂载的 #app 节点。');
 
     var style = doc.createElement('style');
     style.id = 'campus-treasure-ui-style';
-    style.textContent = TREASURE_STYLE;
+    style.textContent = TREASURE_STYLE + '\n' + PROGRESS_STYLE;
     (doc.head || doc.documentElement).appendChild(style);
 
     var prompt = doc.createElement('button');
@@ -1266,6 +1626,7 @@
     mount.appendChild(prompt);
     mount.appendChild(modal);
     mount.appendChild(toast);
+    var progressDom = buildProgressDom(doc, mount);
 
     var dom = {
       mount: mount,
@@ -1293,13 +1654,31 @@
       toastText: doc.getElementById('campus-fragment-toast-text'),
       closeButtons: modal.querySelectorAll('[data-puzzle-close]')
     };
+    var progressKey;
+    for (progressKey in progressDom) {
+      if (Object.prototype.hasOwnProperty.call(progressDom, progressKey)) dom[progressKey] = progressDom[progressKey];
+    }
     if (!dom.promptText || !dom.card || !dom.title || !dom.location || !dom.meta || !dom.promptTextArea ||
         !dom.form || !dom.input || !dom.submit || !dom.format || !dom.options || !dom.feedback || !dom.hints ||
         !dom.hintButtons || !dom.hintList || !dom.close || !dom.toast || !dom.toastTitle || !dom.toastText ||
+        !dom.hud || !dom.hudProgress || !dom.hudObjective || !dom.hudReset || !dom.muteButton || !dom.volumeDown ||
+        !dom.volumeUp || !dom.volumeValue || !dom.audio || !dom.opening || !dom.openingTitle ||
+        !dom.openingPageTitle || !dom.openingText || !dom.openingProgress || !dom.openingPrev || !dom.openingNext ||
+        !dom.openingSkip || !dom.reward || !dom.rewardFragment || !dom.rewardTitle || !dom.rewardFeedback ||
+        !dom.rewardText || !dom.rewardProgress || !dom.rewardContinue || !dom.gameOver || !dom.gameOverTitle ||
+        !dom.gameOverEnding || !dom.gameOverFinalStage || !dom.finalProgress || !dom.finalTime ||
+        !dom.finalAccuracy || !dom.finalFragments || !dom.finalFragmentList || !dom.finalAttempts ||
+        !dom.restartButton || !dom.gameOverReset || !dom.confetti ||
         dom.closeButtons.length === 0) {
       if (prompt.parentNode) prompt.parentNode.removeChild(prompt);
       if (modal.parentNode) modal.parentNode.removeChild(modal);
       if (toast.parentNode) toast.parentNode.removeChild(toast);
+      if (progressDom.hud && progressDom.hud.parentNode) progressDom.hud.parentNode.removeChild(progressDom.hud);
+      if (progressDom.opening && progressDom.opening.parentNode) progressDom.opening.parentNode.removeChild(progressDom.opening);
+      if (progressDom.reward && progressDom.reward.parentNode) progressDom.reward.parentNode.removeChild(progressDom.reward);
+      if (progressDom.gameOver && progressDom.gameOver.parentNode) progressDom.gameOver.parentNode.removeChild(progressDom.gameOver);
+      if (progressDom.audioControls && progressDom.audioControls.parentNode) progressDom.audioControls.parentNode.removeChild(progressDom.audioControls);
+      if (progressDom.audio && progressDom.audio.parentNode) progressDom.audio.parentNode.removeChild(progressDom.audio);
       if (style.parentNode) style.parentNode.removeChild(style);
       throw new Error('宝箱交互界面 DOM 创建不完整。');
     }
@@ -1352,8 +1731,32 @@
       inputLocked: false,
       baseGetAxes: null,
       toastTimer: 0,
-      lastReward: null
+      lastReward: null,
+      openingOpen: false,
+      openingPageIndex: 0,
+      rewardCardOpen: false,
+      rewardCardChestId: null,
+      gameOverOpen: false,
+      started: false,
+      completed: false,
+      elapsedSeconds: 0,
+      attempts: 0,
+      restoring: false,
+      lastSavedSecond: -1,
+      lastAccuracy: 100,
+      audioVolume: AUDIO_DEFAULT_VOLUME,
+      audioMuted: false,
+      audioUnlocked: false,
+      audioDucked: false,
+      audioContext: null,
+      audioError: false,
+      audioGestureBound: false,
+      audioSfxCounts: { correct: 0, chest: 0, clear: 0 }
     };
+
+    function isBlockingOverlay() {
+      return state.openingOpen || state.rewardCardOpen || state.gameOverOpen || state.modalOpen;
+    }
 
     function hidePrompt() {
       if (state.promptChestId === null && dom.prompt.hidden) return;
@@ -1373,7 +1776,7 @@
 
     function refreshPrompt() {
       if (state.disposed) return;
-      if (state.modalOpen) {
+      if (isBlockingOverlay()) {
         hidePrompt();
         return;
       }
@@ -1428,6 +1831,658 @@
         state.toastTimer = 0;
         if (!state.disposed) dom.toast.hidden = true;
       }, 3200);
+    }
+
+    /* ----------------------------------------- M3-3 storage + HUD + cards */
+
+    function getStorage() {
+      try { return global.localStorage || null; } catch (error) { return null; }
+    }
+
+    /* ------------------------------------------------ M3-3 audio: BGM + SFX */
+
+    function readAudioPrefs() {
+      var storage = getStorage();
+      if (!storage) return null;
+      var raw = null;
+      try { raw = storage.getItem(AUDIO_STORAGE_KEY); } catch (error) { return null; }
+      if (!raw) return null;
+      var parsed = null;
+      try { parsed = JSON.parse(raw); } catch (error) { return null; }
+      if (!parsed || typeof parsed !== 'object') return null;
+      var volume = Number(parsed.volume);
+      if (!isFinite(volume) || volume < 0 || volume > 1) volume = AUDIO_DEFAULT_VOLUME;
+      return { muted: parsed.muted === true, volume: volume };
+    }
+
+    function writeAudioPrefs() {
+      var storage = getStorage();
+      if (!storage) return;
+      try {
+        storage.setItem(AUDIO_STORAGE_KEY, JSON.stringify({
+          version: 1,
+          muted: !!state.audioMuted,
+          volume: Math.round(state.audioVolume * 1000) / 1000
+        }));
+      } catch (error) { /* audio preferences are optional */ }
+    }
+
+    function applyAudioState() {
+      if (!dom.audio) return;
+      var volume = state.audioVolume * (state.audioDucked ? AUDIO_DUCK_FACTOR : 1);
+      volume = Math.max(0, Math.min(1, volume));
+      try {
+        dom.audio.volume = volume;
+        dom.audio.muted = !!state.audioMuted;
+      } catch (error) {
+        state.audioError = true;
+      }
+    }
+
+    function updateAudioUi() {
+      if (dom.muteButton) {
+        dom.muteButton.textContent = state.audioMuted ? '取消静音' : '静音';
+        dom.muteButton.setAttribute('aria-pressed', state.audioMuted ? 'true' : 'false');
+        dom.muteButton.setAttribute('aria-label', state.audioMuted ? '取消静音并继续播放背景音乐' : '静音背景音乐与音效');
+        dom.muteButton.setAttribute('title', state.audioMuted ? '取消静音' : '静音');
+      }
+      if (dom.volumeValue) dom.volumeValue.textContent = Math.round(state.audioVolume * 100) + '%';
+    }
+
+    function removeAudioUnlockListeners() {
+      if (!state.audioGestureBound) return;
+      doc.removeEventListener('pointerdown', onFirstAudioGesture, true);
+      doc.removeEventListener('keydown', onFirstAudioGesture, true);
+      doc.removeEventListener('touchstart', onFirstAudioGesture, true);
+      state.audioGestureBound = false;
+    }
+
+    function attemptStartBgm() {
+      if (!dom.audio || state.disposed || state.audioMuted) return false;
+      applyAudioState();
+      var played = null;
+      try {
+        played = dom.audio.play();
+      } catch (error) {
+        state.audioError = true;
+        return false;
+      }
+      if (played && typeof played.then === 'function') {
+        played.then(function () {
+          if (state.disposed) return;
+          state.audioUnlocked = true;
+          state.audioError = false;
+          removeAudioUnlockListeners();
+          updateAudioUi();
+        }, function () {
+          // Autoplay was still blocked (or the load was interrupted); keep the
+          // one-time gesture listeners so the next click/key can try again.
+        });
+      } else {
+        state.audioUnlocked = true;
+        state.audioError = false;
+        removeAudioUnlockListeners();
+        updateAudioUi();
+      }
+      return true;
+    }
+
+    function onFirstAudioGesture() {
+      if (state.disposed) return;
+      if (state.audioMuted) {
+        // The user has now interacted; a later click on "取消静音" may start playback.
+        state.audioUnlocked = true;
+        removeAudioUnlockListeners();
+        updateAudioUi();
+        return;
+      }
+      attemptStartBgm();
+    }
+
+    function syncAudioDuck() {
+      if (!dom.audio) return;
+      var shouldDuck = state.openingOpen || state.modalOpen || state.rewardCardOpen || state.gameOverOpen;
+      if (state.audioDucked === shouldDuck) return;
+      state.audioDucked = shouldDuck;
+      applyAudioState();
+    }
+
+    function setAudioMuted(muted) {
+      var next = !!muted;
+      if (state.audioMuted === next) {
+        applyAudioState();
+        updateAudioUi();
+        return;
+      }
+      if (!state.audioUnlocked) {
+        state.audioUnlocked = true;
+        removeAudioUnlockListeners();
+      }
+      state.audioMuted = next;
+      applyAudioState();
+      if (next) {
+        try { dom.audio.pause(); } catch (error) { state.audioError = true; }
+      } else {
+        attemptStartBgm();
+      }
+      updateAudioUi();
+      writeAudioPrefs();
+    }
+
+    function changeAudioVolume(delta) {
+      var next = Math.round(Math.max(0, Math.min(1, state.audioVolume + delta)) * 100) / 100;
+      if (next === state.audioVolume) {
+        updateAudioUi();
+        return;
+      }
+      state.audioVolume = next;
+      applyAudioState();
+      updateAudioUi();
+      writeAudioPrefs();
+    }
+
+    function onMuteClick(event) {
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
+      setAudioMuted(!state.audioMuted);
+    }
+
+    function onVolumeDownClick(event) {
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
+      changeAudioVolume(-AUDIO_VOLUME_STEP);
+    }
+
+    function onVolumeUpClick(event) {
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
+      changeAudioVolume(AUDIO_VOLUME_STEP);
+    }
+
+    function getAudioContext() {
+      if (state.audioContext) return state.audioContext;
+      var Ctor = global.AudioContext || global.webkitAudioContext;
+      if (!Ctor) return null;
+      try {
+        state.audioContext = new Ctor();
+        state.audioError = false;
+      } catch (error) {
+        state.audioError = true;
+        return null;
+      }
+      return state.audioContext;
+    }
+
+    function playTone(context, frequency, startOffset, duration, peakGain, waveform) {
+      var start = context.currentTime + startOffset;
+      var oscillator = context.createOscillator();
+      var gain = context.createGain();
+      oscillator.type = waveform;
+      oscillator.frequency.setValueAtTime(frequency, start);
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.exponentialRampToValueAtTime(Math.max(0.0001, peakGain), start + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + duration);
+      oscillator.connect(gain);
+      gain.connect(context.destination);
+      oscillator.start(start);
+      oscillator.stop(start + duration + 0.04);
+    }
+
+    function playSfx(kind) {
+      if (state.audioMuted || state.audioVolume <= 0) return false;
+      var context = getAudioContext();
+      if (!context) return false;
+      if (context.state === 'suspended' && typeof context.resume === 'function') {
+        try {
+          var resumed = context.resume();
+          if (resumed && typeof resumed.catch === 'function') resumed.catch(function () {});
+        } catch (error) { /* audio context may be unavailable */ }
+      }
+      var master = state.audioVolume;
+      var sequences = {
+        correct: {
+          waveform: 'triangle',
+          notes: [
+            { f: 659.25, t: 0, d: 0.10, g: 0.34 },
+            { f: 880.0, t: 0.075, d: 0.14, g: 0.36 }
+          ]
+        },
+        chest: {
+          waveform: 'triangle',
+          notes: [
+            { f: 523.25, t: 0.02, d: 0.08, g: 0.3 },
+            { f: 659.25, t: 0.085, d: 0.09, g: 0.3 },
+            { f: 783.99, t: 0.16, d: 0.16, g: 0.34 }
+          ]
+        },
+        clear: {
+          waveform: 'triangle',
+          notes: [
+            { f: 523.25, t: 0.0, d: 0.16, g: 0.3 },
+            { f: 659.25, t: 0.12, d: 0.16, g: 0.3 },
+            { f: 783.99, t: 0.24, d: 0.18, g: 0.32 },
+            { f: 1046.5, t: 0.38, d: 0.34, g: 0.36 }
+          ]
+        }
+      };
+      var sequence = sequences[kind];
+      if (!sequence) return false;
+      try {
+        for (var i = 0; i < sequence.notes.length; i++) {
+          var note = sequence.notes[i];
+          playTone(context, note.f, note.t, note.d, note.g * master, sequence.waveform);
+        }
+        state.audioSfxCounts[kind] = (state.audioSfxCounts[kind] || 0) + 1;
+        return true;
+      } catch (error) {
+        state.audioError = true;
+        return false;
+      }
+    }
+
+    function initAudio() {
+      var prefs = readAudioPrefs();
+      if (prefs) {
+        state.audioMuted = !!prefs.muted;
+        state.audioVolume = prefs.volume;
+      }
+      applyAudioState();
+      updateAudioUi();
+      doc.addEventListener('pointerdown', onFirstAudioGesture, true);
+      doc.addEventListener('keydown', onFirstAudioGesture, true);
+      doc.addEventListener('touchstart', onFirstAudioGesture, true);
+      state.audioGestureBound = true;
+    }
+
+    function readSavedProgress() {
+      var storage = getStorage();
+      if (!storage) return null;
+      var raw = null;
+      try { raw = storage.getItem(SAVE_STORAGE_KEY); } catch (error) { return null; }
+      if (!raw) return null;
+      var parsed = null;
+      try { parsed = JSON.parse(raw); } catch (error) { return null; }
+      if (!parsed || typeof parsed !== 'object') return null;
+
+      var opened = [];
+      if (Array.isArray(parsed.opened)) {
+        for (var oi = 0; oi < parsed.opened.length; oi++) {
+          var id = parsed.opened[oi];
+          if (typeof id !== 'string' || opened.indexOf(id) !== -1) continue;
+          if (!treasures.getState(id)) continue;
+          opened.push(id);
+        }
+      }
+      var elapsed = Number(parsed.elapsedSeconds);
+      if (!isFinite(elapsed) || elapsed < 0) elapsed = 0;
+      var attempts = Math.floor(Number(parsed.attempts));
+      if (!isFinite(attempts) || attempts < opened.length) attempts = opened.length;
+      var started = parsed.started === true || opened.length > 0 || attempts > opened.length || elapsed > 0.05;
+      return { opened: opened, elapsedSeconds: elapsed, attempts: attempts, started: started };
+    }
+
+    function saveProgress() {
+      if (state.disposed || state.restoring) return false;
+      var storage = getStorage();
+      if (!storage) return false;
+      var progress = treasures.getProgress();
+      var opened = [];
+      for (var fi = 0; fi < progress.fragments.length; fi++) opened.push(progress.fragments[fi].chestId);
+      var payload = {
+        version: 1,
+        started: !!state.started,
+        opened: opened,
+        elapsedSeconds: Math.round(state.elapsedSeconds * 1000) / 1000,
+        attempts: Math.max(Math.floor(state.attempts) || 0, opened.length)
+      };
+      try {
+        storage.setItem(SAVE_STORAGE_KEY, JSON.stringify(payload));
+        state.lastSavedSecond = Math.floor(state.elapsedSeconds);
+        return true;
+      } catch (error) {
+        return false;
+      }
+    }
+
+    function clearSavedProgress() {
+      var storage = getStorage();
+      if (!storage) return;
+      try { storage.removeItem(SAVE_STORAGE_KEY); } catch (error) { /* storage is optional */ }
+    }
+
+    function updateHud() {
+      var progress = treasures.getProgress();
+      var opened = progress.opened;
+      var total = progress.total;
+      dom.hudProgress.textContent = '已收集 ' + opened + ' / ' + total;
+      dom.hud.setAttribute('data-opened', String(opened));
+      if (total > 0 && opened >= total) {
+        dom.hudObjective.textContent = '当前目标：星图已集齐，查看通关结算';
+      } else if (opened === 0) {
+        dom.hudObjective.textContent = '当前目标：与引路人交谈两次，寻找并调查宝箱';
+      } else {
+        dom.hudObjective.textContent = '当前目标：继续寻找剩余 ' + (total - opened) + ' 只宝箱';
+      }
+    }
+
+    function computeAccuracyPercent() {
+      var opened = treasures.getProgress().opened;
+      var attempts = Math.max(opened, Math.floor(Number(state.attempts) || 0));
+      if (attempts <= 0) return 100;
+      return Math.max(0, Math.min(100, Math.round((opened / attempts) * 100)));
+    }
+
+    function renderOpeningPage() {
+      var opening = puzzleData.story.opening || {};
+      var pages = Array.isArray(opening.pages) ? opening.pages : [];
+      if (!pages.length) return;
+      if (state.openingPageIndex < 0) state.openingPageIndex = 0;
+      if (state.openingPageIndex >= pages.length) state.openingPageIndex = pages.length - 1;
+      var page = pages[state.openingPageIndex] || {};
+      dom.openingTitle.textContent = opening.title || '星图社的邀请';
+      dom.openingPageTitle.textContent = page.title || '';
+      dom.openingText.textContent = page.text || '';
+      dom.openingProgress.textContent = '第 ' + (state.openingPageIndex + 1) + ' / ' + pages.length + ' 页';
+      dom.openingPrev.disabled = state.openingPageIndex === 0;
+      dom.openingNext.textContent = state.openingPageIndex === pages.length - 1 ? '开始探索' : '下一页';
+    }
+
+    function openOpening() {
+      var opening = puzzleData.story.opening || {};
+      var pages = Array.isArray(opening.pages) ? opening.pages : [];
+      if (!pages.length) {
+        state.started = true;
+        state.completed = false;
+        saveProgress();
+        updateHud();
+        return false;
+      }
+      state.openingOpen = true;
+      state.openingPageIndex = 0;
+      state.rewardCardOpen = false;
+      state.gameOverOpen = false;
+      dom.opening.hidden = false;
+      dom.reward.hidden = true;
+      dom.gameOver.hidden = true;
+      hidePrompt();
+      hideToast();
+      renderOpeningPage();
+      lockInput();
+      focusElement(dom.openingNext);
+      return true;
+    }
+
+    function finishOpening() {
+      if (!state.openingOpen) return false;
+      state.openingOpen = false;
+      dom.opening.hidden = true;
+      state.started = true;
+      state.completed = false;
+      state.lastSavedSecond = -1;
+      saveProgress();
+      updateHud();
+      unlockInput();
+      focusElement(context.canvas);
+      refreshPrompt();
+      return true;
+    }
+
+    function nextOpeningPage() {
+      if (!state.openingOpen) return false;
+      var pages = puzzleData.story.opening && Array.isArray(puzzleData.story.opening.pages) ? puzzleData.story.opening.pages : [];
+      if (!pages.length) return finishOpening();
+      if (state.openingPageIndex >= pages.length - 1) return finishOpening();
+      state.openingPageIndex += 1;
+      renderOpeningPage();
+      focusElement(dom.openingNext);
+      return true;
+    }
+
+    function prevOpeningPage() {
+      if (!state.openingOpen || state.openingPageIndex <= 0) return false;
+      state.openingPageIndex -= 1;
+      renderOpeningPage();
+      focusElement(dom.openingNext);
+      return true;
+    }
+
+    function rememberReward(chestId) {
+      var chest = treasures.getState(chestId);
+      var puzzle = puzzleByChest[chestId] || null;
+      var stage = stageByChest[chestId] || null;
+      var progress = treasures.getProgress();
+      var fragmentName = (chest && chest.fragmentName) || (stage && stage.fragmentName) || '星图碎片';
+      state.lastReward = {
+        chestId: chestId,
+        puzzleId: puzzle ? puzzle.id : null,
+        fragmentId: (chest && chest.fragmentId) || (stage && stage.fragmentId) || '',
+        fragmentName: fragmentName,
+        opened: progress.opened,
+        total: progress.total
+      };
+      return { chest: chest, puzzle: puzzle, stage: stage, progress: progress, fragmentName: fragmentName };
+    }
+
+    function openRewardCard(chestId) {
+      if (state.disposed) return false;
+      var detail = rememberReward(chestId);
+      if (!detail.chest) return false;
+      state.openingOpen = false;
+      state.gameOverOpen = false;
+      state.rewardCardOpen = true;
+      state.rewardCardChestId = chestId;
+      dom.opening.hidden = true;
+      dom.gameOver.hidden = true;
+      dom.rewardFragment.textContent = '星图碎片 · ' + detail.fragmentName;
+      dom.rewardTitle.textContent = detail.stage && detail.stage.title ? detail.stage.title : '星图碎片 · ' + detail.fragmentName;
+      dom.rewardFeedback.textContent = detail.puzzle && detail.puzzle.feedback && detail.puzzle.feedback.correct
+        ? detail.puzzle.feedback.correct : '答案正确！';
+      dom.rewardText.textContent = detail.stage && detail.stage.text ? detail.stage.text : '星图碎片已收入囊中。';
+      dom.rewardProgress.textContent = '已收集 ' + detail.progress.opened + ' / ' + detail.progress.total + ' 角星图';
+      dom.reward.hidden = false;
+      hidePrompt();
+      hideToast();
+      lockInput();
+      focusElement(dom.rewardContinue);
+      return true;
+    }
+
+    function closeRewardCard() {
+      if (!state.rewardCardOpen) return false;
+      state.rewardCardOpen = false;
+      state.rewardCardChestId = null;
+      dom.reward.hidden = true;
+      unlockInput();
+      focusElement(context.canvas);
+      refreshPrompt();
+      return true;
+    }
+
+    function openGameOver(triggerChestId, silent) {
+      if (state.disposed) return false;
+      if (state.modalOpen) closePuzzle();
+      state.openingOpen = false;
+      state.rewardCardOpen = false;
+      state.rewardCardChestId = null;
+      state.gameOverOpen = true;
+      state.completed = true;
+      state.started = true;
+      dom.opening.hidden = true;
+      dom.reward.hidden = true;
+      if (triggerChestId) rememberReward(triggerChestId);
+
+      var progress = treasures.getProgress();
+      var ending = puzzleData.story.ending || {};
+      var stages = Array.isArray(puzzleData.story.stages) ? puzzleData.story.stages : [];
+      var lastStage = stages.length ? stages[stages.length - 1] : null;
+      dom.gameOverTitle.textContent = ending.title || '星图重聚';
+      dom.gameOverEnding.textContent = ending.text || '';
+      dom.gameOverFinalStage.textContent = lastStage ? (lastStage.title + '\n' + lastStage.text) : '';
+      var accuracy = computeAccuracyPercent();
+      state.lastAccuracy = accuracy;
+      dom.finalProgress.textContent = progress.opened + ' / ' + progress.total;
+      dom.finalTime.textContent = formatDuration(state.elapsedSeconds);
+      dom.finalAccuracy.textContent = accuracy + '%';
+      dom.finalFragments.textContent = progress.opened + ' / ' + progress.total;
+      var attempts = Math.max(progress.opened, Math.floor(Number(state.attempts) || 0));
+      dom.finalAttempts.textContent = '作答 ' + attempts + ' 次 · 正确 ' + progress.opened + ' 次 · 错误 ' + Math.max(0, attempts - progress.opened) + ' 次';
+      dom.finalFragmentList.textContent = '';
+      for (var si = 0; si < stages.length; si++) {
+        var stage = stages[si];
+        var chest = treasures.getState(stage.chestId);
+        var item = doc.createElement('li');
+        item.className = 'campus-final-fragment';
+        item.textContent = '✦ ' + (stage.fragmentName || '星图碎片');
+        var status = doc.createElement('span');
+        status.textContent = chest && chest.opened ? '已收集' : '未收集';
+        item.appendChild(status);
+        dom.finalFragmentList.appendChild(item);
+      }
+      dom.gameOver.hidden = false;
+      hidePrompt();
+      hideToast();
+      lockInput();
+      focusElement(dom.restartButton);
+      if (!silent) playSfx('clear');
+      saveProgress();
+      return true;
+    }
+
+    function resetPlayerToSpawn() {
+      var config = player && player.config ? player.config :
+        (global.CampusPlayer && global.CampusPlayer.PLAYER_CONFIG ? global.CampusPlayer.PLAYER_CONFIG : null);
+      var spawnX = config && isFinite(Number(config.spawnX)) ? Number(config.spawnX) : -22;
+      var spawnZ = config && isFinite(Number(config.spawnZ)) ? Number(config.spawnZ) : 0;
+      if (typeof player.setPosition === 'function') {
+        player.setPosition(spawnX, spawnZ);
+      } else if (player.position) {
+        player.position.x = spawnX;
+        player.position.z = spawnZ;
+      }
+      if (player.root && config && isFinite(Number(config.spawnHeading))) {
+        player.root.rotation.y = Number(config.spawnHeading);
+      }
+    }
+
+    function restartGame() {
+      if (state.disposed) return false;
+      if (state.modalOpen) closePuzzle();
+      state.openingOpen = false;
+      state.rewardCardOpen = false;
+      state.gameOverOpen = false;
+      state.modalOpen = false;
+      state.modalChestId = null;
+      state.puzzle = null;
+      state.rewardCardChestId = null;
+      state.solved = false;
+      state.hintsShown = 0;
+      state.openingPageIndex = 0;
+      dom.opening.hidden = true;
+      dom.reward.hidden = true;
+      dom.gameOver.hidden = true;
+      dom.modal.hidden = true;
+      unlockInput();
+      hidePrompt();
+      hideToast();
+      setFeedback('', '');
+      state.elapsedSeconds = 0;
+      state.attempts = 0;
+      state.started = false;
+      state.completed = false;
+      state.lastSavedSecond = -1;
+      state.lastAccuracy = 100;
+      state.lastReward = null;
+      if (npcInteraction && typeof npcInteraction.resetHints === 'function') npcInteraction.resetHints();
+      treasures.resetAll();
+      clearSavedProgress();
+      resetPlayerToSpawn();
+      updateHud();
+      openOpening();
+      return true;
+    }
+
+    function onHudResetClick(event) {
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
+      restartGame();
+    }
+
+    function onOpeningNextClick(event) {
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
+      nextOpeningPage();
+    }
+
+    function onOpeningPrevClick(event) {
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
+      prevOpeningPage();
+    }
+
+    function onOpeningSkipClick(event) {
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
+      finishOpening();
+    }
+
+    function onRewardContinueClick(event) {
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
+      closeRewardCard();
+    }
+
+    function onRestartClick(event) {
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
+      restartGame();
+    }
+
+    function onPageHide() {
+      saveProgress();
+    }
+
+    function onVisibilityChange() {
+      if (doc.hidden) saveProgress();
+    }
+
+    function onTreasureEvent(event) {
+      if (!event || state.disposed) return;
+      if (event.type === 'reset') {
+        if (!state.restoring) updateHud();
+        return;
+      }
+      if (event.type !== 'opened' || state.restoring) return;
+      playSfx('chest');
+      var progress = treasures.getProgress();
+      state.attempts = Math.max(state.attempts, progress.opened);
+      updateHud();
+      saveProgress();
+      if (state.modalOpen) closePuzzle();
+      if (!event.chest) return;
+      if (progress.opened >= progress.total) openGameOver(event.chest.id);
+      else openRewardCard(event.chest.id);
+    }
+
+    function restoreProgress() {
+      var saved = readSavedProgress();
+      var openedIds = saved ? saved.opened : [];
+      state.restoring = true;
+      for (var ri = 0; ri < openedIds.length; ri++) {
+        var existing = treasures.getState(openedIds[ri]);
+        if (existing && !existing.opened) treasures.openChest(openedIds[ri]);
+      }
+      state.restoring = false;
+      var progress = treasures.getProgress();
+      state.attempts = saved ? Math.max(saved.attempts, progress.opened) : 0;
+      state.elapsedSeconds = saved ? saved.elapsedSeconds : 0;
+      state.lastSavedSecond = Math.floor(state.elapsedSeconds);
+      state.started = saved ? saved.started : false;
+      state.completed = progress.total > 0 && progress.opened >= progress.total;
+      state.lastAccuracy = computeAccuracyPercent();
+      updateHud();
+      if (state.completed) {
+        state.started = true;
+        var fragments = progress.fragments;
+        openGameOver(fragments.length ? fragments[fragments.length - 1].chestId : null, true);
+      } else if (state.started) {
+        refreshPrompt();
+      } else {
+        state.attempts = 0;
+        state.elapsedSeconds = 0;
+        state.lastSavedSecond = -1;
+        openOpening();
+      }
     }
 
     function updateHintButtons() {
@@ -1524,12 +2579,14 @@
     }
 
     function lockInput() {
+      syncAudioDuck();
       if (state.inputLocked) return;
       state.baseGetAxes = input.getAxes;
       input.getAxes = function () { return { x: 0, z: 0 }; };
       state.inputLocked = true;
       if (typeof input.clear === 'function') input.clear();
       if (cameraRig && typeof cameraRig.cancelDrag === 'function') cameraRig.cancelDrag();
+      syncAudioDuck();
     }
 
     function unlockInput() {
@@ -1539,10 +2596,11 @@
         state.inputLocked = false;
       }
       if (typeof input.clear === 'function') input.clear();
+      syncAudioDuck();
     }
 
     function openPuzzle(chestId) {
-      if (state.disposed || state.modalOpen) return false;
+      if (state.disposed || isBlockingOverlay()) return false;
       if (npcInteraction && typeof npcInteraction.getState === 'function') {
         var npcState = npcInteraction.getState();
         if (npcState && npcState.open) return false;
@@ -1617,31 +2675,6 @@
       return true;
     }
 
-    function fulfillChest(puzzle, chestId) {
-      var progress = treasures.getProgress();
-      var chest = treasures.getState(chestId);
-      var stage = stageById[puzzle.storyStageId] || stageByChest[chestId] || null;
-      var fragmentName = (chest && chest.fragmentName) || (stage && stage.fragmentName) || '星图碎片';
-      var fragmentId = (chest && chest.fragmentId) || (stage && stage.fragmentId) || '';
-      state.solved = true;
-      state.lastReward = {
-        chestId: chestId,
-        puzzleId: puzzle.id,
-        fragmentId: fragmentId,
-        fragmentName: fragmentName,
-        opened: progress.opened,
-        total: progress.total
-      };
-      var lines = [];
-      if (puzzle.feedback && puzzle.feedback.correct) lines.push(puzzle.feedback.correct);
-      lines.push('已收集 ' + progress.opened + ' / ' + progress.total + ' 角星图');
-      // M3-2: success feedback is shown as a status toast outside the modal, and
-      // the puzzle overlay closes immediately. The toast is informational only
-      // (no persistent HUD / story card / Game Over here — those belong to M3-3).
-      closePuzzle();
-      showToast('星图碎片 · ' + fragmentName, lines.join('\n'));
-    }
-
     function submitAnswer() {
       if (!state.modalOpen || state.solved || !state.puzzle) return;
       var puzzle = state.puzzle;
@@ -1651,6 +2684,9 @@
         focusElement(dom.input);
         return;
       }
+      state.attempts = Math.max(state.attempts, treasures.getProgress().opened);
+      state.attempts += 1;
+      saveProgress();
       var accepted = Array.isArray(puzzle.acceptedAnswers) ? puzzle.acceptedAnswers : [];
       var correct = false;
       for (var ai = 0; ai < accepted.length; ai++) {
@@ -1669,13 +2705,15 @@
 
       // The treasure system is the single source of truth: openChest returns true
       // exactly once per chest, so a repeated correct answer cannot award twice.
+      // Its subscribed 'opened' event closes this puzzle, updates the HUD/save and
+      // opens the reward card (or the Game Over screen for the fifth chest).
+      playSfx('correct');
       var firstOpen = treasures.openChest(state.modalChestId);
       if (!firstOpen) {
+        state.solved = true;
         closePuzzle();
-        showToast('宝箱已开启', '这只宝箱的星图碎片已经领取过了，不会重复获得。');
         return;
       }
-      fulfillChest(puzzle, state.modalChestId);
     }
 
     function onPromptClick(event) {
@@ -1728,8 +2766,8 @@
       submitAnswer();
     }
 
-    function getFocusableElements() {
-      var candidates = dom.modal.querySelectorAll('button, input, [href], select, textarea, [tabindex]:not([tabindex="-1"])');
+    function getFocusableElements(container) {
+      var candidates = container.querySelectorAll('button, input, [href], select, textarea, [tabindex]:not([tabindex="-1"])');
       var out = [];
       for (var fi = 0; fi < candidates.length; fi++) {
         var element = candidates[fi];
@@ -1740,8 +2778,8 @@
       return out;
     }
 
-    function keepFocusInModal(event) {
-      var focusable = getFocusableElements();
+    function trapFocus(event, container) {
+      var focusable = getFocusableElements(container);
       if (!focusable.length) return;
       var active = doc.activeElement;
       var index = focusable.indexOf(active);
@@ -1759,6 +2797,60 @@
     function onKeyDown(event) {
       if (state.disposed) return;
       if (event.isComposing || event.keyCode === 229) return;
+      var isTab = event.key === 'Tab' || event.code === 'Tab';
+      if (state.gameOverOpen) {
+        if (isTab) {
+          if (!event.ctrlKey && !event.metaKey && !event.altKey) trapFocus(event, dom.gameOver);
+          return;
+        }
+        if (event.repeat) return;
+        if ((event.code === 'KeyR' || event.key === 'r' || event.key === 'R') &&
+            !event.ctrlKey && !event.metaKey && !event.altKey && !isEditableTarget(event.target)) {
+          if (event.cancelable) event.preventDefault();
+          restartGame();
+        }
+        return;
+      }
+      if (state.openingOpen) {
+        if (isTab) {
+          if (!event.ctrlKey && !event.metaKey && !event.altKey) trapFocus(event, dom.opening);
+          return;
+        }
+        if (event.repeat) return;
+        if (event.code === 'Escape' || event.key === 'Escape') {
+          if (event.cancelable) event.preventDefault();
+          finishOpening();
+          return;
+        }
+        if (event.code === 'ArrowRight' || event.key === 'ArrowRight') {
+          if (event.cancelable) event.preventDefault();
+          nextOpeningPage();
+          return;
+        }
+        if (event.code === 'ArrowLeft' || event.key === 'ArrowLeft') {
+          if (event.cancelable) event.preventDefault();
+          prevOpeningPage();
+        }
+        return;
+      }
+      if (state.rewardCardOpen) {
+        if (isTab) {
+          if (!event.ctrlKey && !event.metaKey && !event.altKey) trapFocus(event, dom.reward);
+          return;
+        }
+        if (event.repeat) return;
+        if (event.code === 'Escape' || event.key === 'Escape') {
+          if (event.cancelable) event.preventDefault();
+          closeRewardCard();
+          return;
+        }
+        if ((event.code === 'Enter' || event.key === 'Enter') && event.target !== dom.rewardContinue) {
+          if (event.ctrlKey || event.metaKey || event.altKey) return;
+          if (event.cancelable) event.preventDefault();
+          closeRewardCard();
+        }
+        return;
+      }
       if (!state.modalOpen) {
         if (event.code === 'KeyE' && !event.repeat && !event.ctrlKey && !event.metaKey && !event.altKey &&
             state.promptChestId !== null && !isEditableTarget(event.target)) {
@@ -1770,7 +2862,7 @@
       if (event.repeat) return;
       if (event.key === 'Tab' || event.code === 'Tab') {
         if (event.ctrlKey || event.metaKey || event.altKey) return;
-        keepFocusInModal(event);
+        trapFocus(event, dom.modal);
         return;
       }
       if (event.code === 'Escape' || event.key === 'Escape') {
@@ -1791,14 +2883,30 @@
     dom.hintButtons.addEventListener('click', onHintClick);
     dom.options.addEventListener('click', onOptionClick);
     dom.input.addEventListener('input', onInputChanged);
+    dom.hudReset.addEventListener('click', onHudResetClick);
+    dom.openingNext.addEventListener('click', onOpeningNextClick);
+    dom.openingPrev.addEventListener('click', onOpeningPrevClick);
+    dom.openingSkip.addEventListener('click', onOpeningSkipClick);
+    dom.rewardContinue.addEventListener('click', onRewardContinueClick);
+    dom.restartButton.addEventListener('click', onRestartClick);
+    dom.gameOverReset.addEventListener('click', onRestartClick);
+    dom.muteButton.addEventListener('click', onMuteClick);
+    dom.volumeDown.addEventListener('click', onVolumeDownClick);
+    dom.volumeUp.addEventListener('click', onVolumeUpClick);
+    global.addEventListener('pagehide', onPageHide);
+    doc.addEventListener('visibilitychange', onVisibilityChange);
     var cbi;
     for (cbi = 0; cbi < dom.closeButtons.length; cbi++) dom.closeButtons[cbi].addEventListener('click', onCloseClick);
 
-    refreshPrompt();
+    initAudio();
+    var unsubscribeTreasure = null;
+    if (typeof treasures.subscribe === 'function') unsubscribeTreasure = treasures.subscribe(onTreasureEvent);
+    restoreProgress();
 
     function getState() {
       var hints = state.puzzle && Array.isArray(state.puzzle.hints) ? state.puzzle.hints : [];
       var progress = treasures.getProgress();
+      var openingPages = puzzleData.story.opening && Array.isArray(puzzleData.story.opening.pages) ? puzzleData.story.opening.pages : [];
       return {
         promptVisible: state.promptChestId !== null && !dom.prompt.hidden,
         promptChestId: state.promptChestId,
@@ -1818,12 +2926,67 @@
         openedCount: progress.opened,
         totalChests: progress.total,
         lastReward: state.lastReward,
-        toastVisible: !dom.toast.hidden
+        toastVisible: !dom.toast.hidden,
+        openingOpen: state.openingOpen,
+        openingPageIndex: state.openingPageIndex,
+        openingPageCount: openingPages.length,
+        openingTitle: dom.openingTitle.textContent,
+        openingPageTitle: dom.openingPageTitle.textContent,
+        openingText: dom.openingText.textContent,
+        openingProgressText: dom.openingProgress.textContent,
+        rewardCardOpen: state.rewardCardOpen,
+        rewardCardChestId: state.rewardCardChestId,
+        rewardTitle: dom.rewardTitle.textContent,
+        rewardText: dom.rewardText.textContent,
+        gameOverOpen: state.gameOverOpen,
+        completed: state.completed,
+        started: state.started,
+        elapsedSeconds: Math.round(state.elapsedSeconds * 1000) / 1000,
+        elapsedText: formatDuration(state.elapsedSeconds),
+        attempts: Math.max(Math.floor(state.attempts) || 0, progress.opened),
+        accuracy: computeAccuracyPercent(),
+        hudProgressText: dom.hudProgress.textContent,
+        hudObjective: dom.hudObjective.textContent,
+        hudVisible: !dom.hud.hidden,
+        finalProgress: dom.finalProgress.textContent,
+        finalTime: dom.finalTime.textContent,
+        finalAccuracy: dom.finalAccuracy.textContent,
+        finalFragments: dom.finalFragments.textContent,
+        confettiPieceCount: dom.confetti ? dom.confetti.children.length : 0,
+        saveKey: SAVE_STORAGE_KEY,
+        audioVolume: state.audioVolume,
+        audioMuted: state.audioMuted,
+        audioDucked: state.audioDucked,
+        audioUnlocked: state.audioUnlocked,
+        audioPlaying: dom.audio ? !dom.audio.paused : false,
+        audioReadyState: dom.audio ? dom.audio.readyState : 0,
+        audioSrc: dom.audio ? dom.audio.src : '',
+        audioContextCreated: !!state.audioContext,
+        audioGestureBound: state.audioGestureBound,
+        audioError: state.audioError,
+        audioPrefsKey: AUDIO_STORAGE_KEY,
+        sfxCounts: {
+          correct: state.audioSfxCounts.correct || 0,
+          chest: state.audioSfxCounts.chest || 0,
+          clear: state.audioSfxCounts.clear || 0
+        }
       };
     }
 
     function dispose() {
       if (state.disposed) return;
+      if (state.started && !state.restoring) saveProgress();
+      removeAudioUnlockListeners();
+      if (dom.audio) {
+        try { dom.audio.pause(); } catch (error) { /* dispose is best-effort */ }
+      }
+      if (state.audioContext && typeof state.audioContext.close === 'function') {
+        try {
+          var closingAudio = state.audioContext.close();
+          if (closingAudio && typeof closingAudio.catch === 'function') closingAudio.catch(function () {});
+        } catch (error) { /* ignore unavailable audio context */ }
+      }
+      state.audioContext = null;
       state.disposed = true;
       if (state.inputLocked) {
         input.getAxes = state.baseGetAxes;
@@ -1836,12 +2999,28 @@
       }
       if (typeof input.clear === 'function') input.clear();
       global.removeEventListener('keydown', onKeyDown);
+      global.removeEventListener('pagehide', onPageHide);
+      doc.removeEventListener('visibilitychange', onVisibilityChange);
       dom.prompt.removeEventListener('click', onPromptClick);
       dom.form.removeEventListener('submit', onSubmit);
       dom.hintButtons.removeEventListener('click', onHintClick);
       dom.options.removeEventListener('click', onOptionClick);
       dom.input.removeEventListener('input', onInputChanged);
+      dom.hudReset.removeEventListener('click', onHudResetClick);
+      dom.openingNext.removeEventListener('click', onOpeningNextClick);
+      dom.openingPrev.removeEventListener('click', onOpeningPrevClick);
+      dom.openingSkip.removeEventListener('click', onOpeningSkipClick);
+      dom.rewardContinue.removeEventListener('click', onRewardContinueClick);
+      dom.restartButton.removeEventListener('click', onRestartClick);
+      dom.gameOverReset.removeEventListener('click', onRestartClick);
+      dom.muteButton.removeEventListener('click', onMuteClick);
+      dom.volumeDown.removeEventListener('click', onVolumeDownClick);
+      dom.volumeUp.removeEventListener('click', onVolumeUpClick);
       for (var di = 0; di < dom.closeButtons.length; di++) dom.closeButtons[di].removeEventListener('click', onCloseClick);
+      if (typeof unsubscribeTreasure === 'function') unsubscribeTreasure();
+      state.openingOpen = false;
+      state.rewardCardOpen = false;
+      state.gameOverOpen = false;
       state.modalOpen = false;
       state.modalChestId = null;
       state.puzzle = null;
@@ -1850,19 +3029,42 @@
       dom.prompt.hidden = true;
       dom.modal.hidden = true;
       dom.toast.hidden = true;
+      dom.hud.hidden = true;
+      dom.opening.hidden = true;
+      dom.reward.hidden = true;
+      dom.gameOver.hidden = true;
       if (dom.prompt.parentNode) dom.prompt.parentNode.removeChild(dom.prompt);
       if (dom.modal.parentNode) dom.modal.parentNode.removeChild(dom.modal);
       if (dom.toast.parentNode) dom.toast.parentNode.removeChild(dom.toast);
+      if (dom.hud.parentNode) dom.hud.parentNode.removeChild(dom.hud);
+      if (dom.opening.parentNode) dom.opening.parentNode.removeChild(dom.opening);
+      if (dom.reward.parentNode) dom.reward.parentNode.removeChild(dom.reward);
+      if (dom.gameOver.parentNode) dom.gameOver.parentNode.removeChild(dom.gameOver);
+      if (dom.audioControls.parentNode) dom.audioControls.parentNode.removeChild(dom.audioControls);
+      if (dom.audio.parentNode) dom.audio.parentNode.removeChild(dom.audio);
       if (dom.style.parentNode) dom.style.parentNode.removeChild(dom.style);
     }
 
     return {
       getState: getState,
       isModalOpen: function () { return state.modalOpen; },
+      isBlockingOverlay: isBlockingOverlay,
       refreshPrompt: refreshPrompt,
       openPuzzle: openPuzzle,
       closePuzzle: closePuzzle,
-      update: function () { refreshPrompt(); },
+      restart: restartGame,
+      update: function (deltaSeconds) {
+        if (state.disposed) return;
+        if (state.started && !state.completed) {
+          var dt = Number(deltaSeconds);
+          if (!isFinite(dt) || dt < 0) dt = 0;
+          state.elapsedSeconds += dt;
+          var whole = Math.floor(state.elapsedSeconds);
+          if (whole !== state.lastSavedSecond) saveProgress();
+        }
+        syncAudioDuck();
+        refreshPrompt();
+      },
       dispose: dispose
     };
   }
@@ -1875,8 +3077,8 @@
         system = createTreasureInteractionSystem(context);
         context.treasureInteraction = system;
       },
-      update: function () {
-        if (system) system.update();
+      update: function (deltaSeconds, elapsedSeconds) {
+        if (system) system.update(deltaSeconds, elapsedSeconds);
       },
       dispose: function (context) {
         if (!system) return;

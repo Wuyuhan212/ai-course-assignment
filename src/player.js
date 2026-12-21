@@ -35,8 +35,8 @@
 
   var PLAYER_CONFIG = Object.freeze({
     moveSpeed: 16,          // world units per second (M1 keeps this parameter)
-    spawnX: 59,             // east side of 图书馆前广场 (centre 57/41, radius 6)
-    spawnZ: 38.5,           // 3.5 units from the future npc-librarian start
+    spawnX: -22,            // 学堂路中段（逸仙大道北侧）；距最近宝箱约 36.2 单位
+    spawnZ: 0,              // 原 (59, 38.5) 距最近宝箱约 11.9 单位，现移远
     spawnHeading: 2.7917,   // faces initial camera-forward (north-north-east)
     bodyRadius: 0.55        // M1-2 collision circle radius (keeps roads/chests reachable)
   });
