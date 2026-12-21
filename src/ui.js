@@ -3,7 +3,8 @@
  * plus M3-1 treasure prompt, M3-2 puzzle overlay / answer validation and
  * M3-3 opening story / persistent HUD / reward cards / Game Over / local save.
  *
- * Classic same-origin script (no imports, fetch, external assets or libraries).
+ * Classic same-origin script (no imports, fetch, external libraries or network
+ * resources; only the bundled same-origin assets/bgm.mp3 is used as audio).
  * Loaded by the small bridge at the end of data/campus.js because index.html and
  * src/main.js are outside this Issue's file set. Auto-mounts as the
  * "npcInteraction" module once the player + npc modules are running.
@@ -54,6 +55,12 @@
  *     and attempts. Malformed/blocked storage is ignored without throwing.
  *   - "重新开始"/R and "重置进度" restore spawn, clear hints/chests/progress/save,
  *     close every overlay and replay the opening story without a page refresh.
+ *   - Audio: assets/bgm.mp3 loops at a moderate default volume (0.25), starts only
+ *     after the first click/keydown, ducks while a story/puzzle/reward/Game Over
+ *     overlay is open, and has explicit mute + volume controls. Mute/volume
+ *     preferences persist under AUDIO_STORAGE_KEY. Correct answers, chest opens
+ *     and Game Over play short synthesized Web Audio cues (no sound files needed);
+ *     mute also disables those cues.
  *
  * Runtime handle exposed on context.treasureInteraction:
  *   { getState(), isModalOpen(), isBlockingOverlay(), refreshPrompt(),
@@ -67,6 +74,10 @@
     defaultSwitchMargin: 0.35
   });
   var SAVE_STORAGE_KEY = 'campus-treasure:progress:v1';
+  var AUDIO_STORAGE_KEY = 'campus-treasure:audio:v1';
+  var AUDIO_DEFAULT_VOLUME = 0.25;
+  var AUDIO_DUCK_FACTOR = 0.28;
+  var AUDIO_VOLUME_STEP = 0.05;
 
   function formatDuration(totalSeconds) {
     var seconds = Math.max(0, Math.floor(Number(totalSeconds) || 0));
@@ -149,7 +160,7 @@
     '  display: flex;',
     '  align-items: center;',
     '  justify-content: center;',
-    '  padding: 24px;',
+    '  padding: 24px 24px 76px;',
     '  background: radial-gradient(circle at 50% 45%, rgba(7, 27, 32, 0.45), rgba(2, 9, 14, 0.74));',
     '  -webkit-backdrop-filter: blur(5px);',
     '  backdrop-filter: blur(5px);',
@@ -158,7 +169,7 @@
     '.campus-npc-dialog__card {',
     '  position: relative;',
     '  width: min(580px, 100%);',
-    '  max-height: calc(100vh - 48px);',
+    '  max-height: calc(100vh - 100px);',
     '  overflow: auto;',
     '  padding: 30px 32px 24px;',
     '  border: 1px solid rgba(247, 216, 139, 0.34);',
@@ -339,9 +350,9 @@
     '    font-size: 12.5px;',
     '  }',
     '  .campus-npc-prompt__tap { display: none; }',
-    '  .campus-npc-dialog { padding: 12px; }',
+    '  .campus-npc-dialog { padding: 12px 12px 64px; }',
     '  .campus-npc-dialog__card {',
-    '    max-height: calc(100vh - 24px);',
+    '    max-height: calc(100vh - 76px);',
     '    padding: 24px 20px 18px;',
     '    border-radius: 18px;',
     '  }',
@@ -381,7 +392,7 @@
     '  display: flex;',
     '  align-items: center;',
     '  justify-content: center;',
-    '  padding: 24px;',
+    '  padding: 24px 24px 76px;',
     '  background: radial-gradient(circle at 50% 42%, rgba(8, 30, 35, 0.52), rgba(2, 9, 14, 0.83));',
     '  -webkit-backdrop-filter: blur(6px);',
     '  backdrop-filter: blur(6px);',
@@ -391,7 +402,7 @@
     '.campus-puzzle__card {',
     '  position: relative;',
     '  width: min(660px, 100%);',
-    '  max-height: calc(100vh - 48px);',
+    '  max-height: calc(100vh - 100px);',
     '  overflow: auto;',
     '  padding: 30px 32px 24px;',
     '  border: 1px solid rgba(247, 216, 139, 0.38);',
@@ -734,9 +745,9 @@
     '.campus-puzzle__hint-button:focus-visible,',
     '.campus-puzzle__option:focus-visible { outline: 2px solid #8fe3c2; outline-offset: 3px; }',
     '@media (max-width: 560px) {',
-    '  .campus-puzzle { padding: 10px; }',
+    '  .campus-puzzle { padding: 10px 10px 64px; }',
     '  .campus-puzzle__card {',
-    '    max-height: calc(100vh - 20px);',
+    '    max-height: calc(100vh - 74px);',
     '    padding: 23px 16px 17px;',
     '    border-radius: 18px;',
     '  }',
@@ -781,6 +792,13 @@
     '.campus-hud__progress { margin: 0; color: #fffaf0; font-family: "STZhongsong", "Songti SC", "SimSun", Georgia, serif; font-size: 22px; font-weight: 700; line-height: 1.35; letter-spacing: .04em; white-space: nowrap; }',
     '.campus-hud__objective { margin: 4px 0 0; color: #c8e0d9; font-size: 12px; line-height: 1.55; }',
     '.campus-hud__keys { margin: 4px 0 0; color: #8eaca5; font-size: 10.3px; line-height: 1.55; }',
+    '.campus-hud__audio { position: fixed; right: 16px; bottom: 18px; z-index: 90; display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 5px 6px; max-width: calc(100vw - 20px); margin: 0; padding: 5px 9px; border: 1px solid rgba(247, 216, 139, 0.26); border-radius: 999px; background: rgba(5, 18, 25, 0.88); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.05); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); color: #edf7f2; pointer-events: auto; }',
+    '.campus-hud__audio-button { padding: 3px 8px; border: 1px solid rgba(143, 227, 194, 0.28); border-radius: 999px; background: rgba(143, 227, 194, 0.07); color: #c7e8de; font: inherit; font-size: 10.5px; line-height: 1.5; white-space: nowrap; cursor: pointer; -webkit-appearance: none; appearance: none; }',
+    '.campus-hud__audio-button:hover { border-color: rgba(247, 216, 139, 0.7); color: #fff2cf; }',
+    '.campus-hud__audio-button:focus-visible { outline: 2px solid #8fe3c2; outline-offset: 2px; }',
+    '.campus-hud__audio-button[aria-pressed="true"] { border-color: rgba(255, 179, 157, 0.65); background: rgba(255, 179, 157, 0.1); color: #ffd2c6; }',
+    '.campus-hud__volume-value { min-width: 29px; color: #9fb9b3; font-size: 10.5px; line-height: 1.5; font-variant-numeric: tabular-nums; text-align: right; }',
+    '.campus-bgm { display: none !important; }',
     '.campus-hud__reset { pointer-events: auto; margin-top: 6px; padding: 3px 10px; border: 1px solid rgba(182, 225, 212, .26); border-radius: 999px; background: rgba(255, 255, 255, .03); color: #a9c7bf; font: inherit; font-size: 10.5px; cursor: pointer; }',
     '.campus-hud__reset:hover { border-color: rgba(255, 179, 157, .65); color: #ffd2c6; }',
     '.campus-hud__reset:focus-visible { outline: 2px solid #8fe3c2; outline-offset: 2px; }',
@@ -790,6 +808,8 @@
     '  .campus-hud__progress { font-size: 19px; }',
     '  .campus-hud__objective { font-size: 11.3px; }',
     '  .campus-hud__keys { font-size: 9.5px; }',
+    '  .campus-hud__audio { right: 10px; bottom: 10px; padding: 4px 7px; gap: 4px 5px; }',
+    '  .campus-hud__audio-button { padding: 3px 7px; font-size: 10px; }',
     '}',
     '.campus-screen {',
     '  position: absolute;',
@@ -798,7 +818,7 @@
     '  display: flex;',
     '  align-items: center;',
     '  justify-content: center;',
-    '  padding: 24px;',
+    '  padding: 24px 24px 76px;',
     '  background: radial-gradient(circle at 50% 42%, rgba(8, 30, 35, 0.72), rgba(2, 9, 14, 0.93));',
     '  -webkit-backdrop-filter: blur(7px);',
     '  backdrop-filter: blur(7px);',
@@ -808,7 +828,7 @@
     '  position: relative;',
     '  z-index: 1;',
     '  width: min(620px, 100%);',
-    '  max-height: calc(100vh - 48px);',
+    '  max-height: calc(100vh - 100px);',
     '  overflow: auto;',
     '  padding: 30px 32px 26px;',
     '  border: 1px solid rgba(247, 216, 139, 0.36);',
@@ -881,8 +901,8 @@
     '@media (max-width: 900px) { .campus-final-fragments { grid-template-columns: repeat(3, minmax(0, 1fr)); } }',
     '@media (max-width: 700px) { .campus-gameover__stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }',
     '@media (max-width: 560px) {',
-    '  .campus-screen { padding: 10px; }',
-    '  .campus-screen__card { max-height: calc(100vh - 20px); padding: 23px 17px 18px; border-radius: 19px; }',
+    '  .campus-screen { padding: 10px 10px 64px; }',
+    '  .campus-screen__card { max-height: calc(100vh - 74px); padding: 23px 17px 18px; border-radius: 19px; }',
     '  .campus-screen__title { font-size: 26px; }',
     '  .campus-opening__text, .campus-reward__text, .campus-gameover__ending { font-size: 13.8px; line-height: 1.85; }',
     '  .campus-opening__actions { align-items: flex-start; flex-direction: column; }',
@@ -1306,7 +1326,6 @@
 
     function dispose() {
       if (state.disposed) return;
-      if (state.started && !state.restoring) saveProgress();
       state.disposed = true;
       if (state.inputLocked) {
         input.getAxes = state.baseGetAxes;
@@ -1315,8 +1334,6 @@
       }
       if (typeof input.clear === 'function') input.clear();
       global.removeEventListener('keydown', onKeyDown);
-      global.removeEventListener('pagehide', onPageHide);
-      doc.removeEventListener('visibilitychange', onVisibilityChange);
       dom.prompt.removeEventListener('click', onPromptClick);
       for (var i = 0; i < dom.closeButtons.length; i++) dom.closeButtons[i].removeEventListener('click', onCloseClick);
       state.promptNpcId = null;
@@ -1449,7 +1466,32 @@
       '</div>'
     ].join('\n');
 
+    var audioControls = doc.createElement('div');
+    audioControls.id = 'campus-audio-controls';
+    audioControls.className = 'campus-hud__audio';
+    audioControls.setAttribute('role', 'group');
+    audioControls.setAttribute('aria-label', '背景音乐控制');
+    audioControls.innerHTML = [
+      '<button type="button" id="campus-mute-button" class="campus-hud__audio-button" aria-pressed="false" title="静音背景音乐与音效">静音</button>',
+      '<button type="button" id="campus-volume-down" class="campus-hud__audio-button" aria-label="降低背景音乐音量">音量 −</button>',
+      '<button type="button" id="campus-volume-up" class="campus-hud__audio-button" aria-label="提高背景音乐音量">音量 ＋</button>',
+      '<span id="campus-volume-value" class="campus-hud__volume-value">25%</span>'
+    ].join('\n');
+
+    var audio = doc.createElement('audio');
+    audio.id = 'campus-bgm';
+    audio.className = 'campus-bgm';
+    audio.hidden = true;
+    audio.preload = 'auto';
+    audio.loop = true;
+    audio.setAttribute('playsinline', '');
+    audio.setAttribute('aria-hidden', 'true');
+    var audioBase = doc.baseURI || (doc.defaultView && doc.defaultView.location ? doc.defaultView.location.href : 'http://127.0.0.1/');
+    audio.src = new URL('assets/bgm.mp3', audioBase).href;
+
     mount.appendChild(hud);
+    mount.appendChild(audioControls);
+    mount.appendChild(audio);
     mount.appendChild(opening);
     mount.appendChild(reward);
     mount.appendChild(gameover);
@@ -1476,6 +1518,12 @@
       hudProgress: doc.getElementById('campus-hud-progress'),
       hudObjective: doc.getElementById('campus-hud-objective'),
       hudReset: doc.getElementById('campus-hud-reset'),
+      muteButton: doc.getElementById('campus-mute-button'),
+      volumeDown: doc.getElementById('campus-volume-down'),
+      volumeUp: doc.getElementById('campus-volume-up'),
+      volumeValue: doc.getElementById('campus-volume-value'),
+      audioControls: audioControls,
+      audio: audio,
       opening: opening,
       openingTitle: doc.getElementById('campus-opening-title'),
       openingPageTitle: doc.getElementById('campus-opening-page-title'),
@@ -1613,7 +1661,8 @@
     if (!dom.promptText || !dom.card || !dom.title || !dom.location || !dom.meta || !dom.promptTextArea ||
         !dom.form || !dom.input || !dom.submit || !dom.format || !dom.options || !dom.feedback || !dom.hints ||
         !dom.hintButtons || !dom.hintList || !dom.close || !dom.toast || !dom.toastTitle || !dom.toastText ||
-        !dom.hud || !dom.hudProgress || !dom.hudObjective || !dom.hudReset || !dom.opening || !dom.openingTitle ||
+        !dom.hud || !dom.hudProgress || !dom.hudObjective || !dom.hudReset || !dom.muteButton || !dom.volumeDown ||
+        !dom.volumeUp || !dom.volumeValue || !dom.audio || !dom.opening || !dom.openingTitle ||
         !dom.openingPageTitle || !dom.openingText || !dom.openingProgress || !dom.openingPrev || !dom.openingNext ||
         !dom.openingSkip || !dom.reward || !dom.rewardFragment || !dom.rewardTitle || !dom.rewardFeedback ||
         !dom.rewardText || !dom.rewardProgress || !dom.rewardContinue || !dom.gameOver || !dom.gameOverTitle ||
@@ -1628,6 +1677,8 @@
       if (progressDom.opening && progressDom.opening.parentNode) progressDom.opening.parentNode.removeChild(progressDom.opening);
       if (progressDom.reward && progressDom.reward.parentNode) progressDom.reward.parentNode.removeChild(progressDom.reward);
       if (progressDom.gameOver && progressDom.gameOver.parentNode) progressDom.gameOver.parentNode.removeChild(progressDom.gameOver);
+      if (progressDom.audioControls && progressDom.audioControls.parentNode) progressDom.audioControls.parentNode.removeChild(progressDom.audioControls);
+      if (progressDom.audio && progressDom.audio.parentNode) progressDom.audio.parentNode.removeChild(progressDom.audio);
       if (style.parentNode) style.parentNode.removeChild(style);
       throw new Error('宝箱交互界面 DOM 创建不完整。');
     }
@@ -1692,7 +1743,15 @@
       attempts: 0,
       restoring: false,
       lastSavedSecond: -1,
-      lastAccuracy: 100
+      lastAccuracy: 100,
+      audioVolume: AUDIO_DEFAULT_VOLUME,
+      audioMuted: false,
+      audioUnlocked: false,
+      audioDucked: false,
+      audioContext: null,
+      audioError: false,
+      audioGestureBound: false,
+      audioSfxCounts: { correct: 0, chest: 0, clear: 0 }
     };
 
     function isBlockingOverlay() {
@@ -1778,6 +1837,258 @@
 
     function getStorage() {
       try { return global.localStorage || null; } catch (error) { return null; }
+    }
+
+    /* ------------------------------------------------ M3-3 audio: BGM + SFX */
+
+    function readAudioPrefs() {
+      var storage = getStorage();
+      if (!storage) return null;
+      var raw = null;
+      try { raw = storage.getItem(AUDIO_STORAGE_KEY); } catch (error) { return null; }
+      if (!raw) return null;
+      var parsed = null;
+      try { parsed = JSON.parse(raw); } catch (error) { return null; }
+      if (!parsed || typeof parsed !== 'object') return null;
+      var volume = Number(parsed.volume);
+      if (!isFinite(volume) || volume < 0 || volume > 1) volume = AUDIO_DEFAULT_VOLUME;
+      return { muted: parsed.muted === true, volume: volume };
+    }
+
+    function writeAudioPrefs() {
+      var storage = getStorage();
+      if (!storage) return;
+      try {
+        storage.setItem(AUDIO_STORAGE_KEY, JSON.stringify({
+          version: 1,
+          muted: !!state.audioMuted,
+          volume: Math.round(state.audioVolume * 1000) / 1000
+        }));
+      } catch (error) { /* audio preferences are optional */ }
+    }
+
+    function applyAudioState() {
+      if (!dom.audio) return;
+      var volume = state.audioVolume * (state.audioDucked ? AUDIO_DUCK_FACTOR : 1);
+      volume = Math.max(0, Math.min(1, volume));
+      try {
+        dom.audio.volume = volume;
+        dom.audio.muted = !!state.audioMuted;
+      } catch (error) {
+        state.audioError = true;
+      }
+    }
+
+    function updateAudioUi() {
+      if (dom.muteButton) {
+        dom.muteButton.textContent = state.audioMuted ? '取消静音' : '静音';
+        dom.muteButton.setAttribute('aria-pressed', state.audioMuted ? 'true' : 'false');
+        dom.muteButton.setAttribute('aria-label', state.audioMuted ? '取消静音并继续播放背景音乐' : '静音背景音乐与音效');
+        dom.muteButton.setAttribute('title', state.audioMuted ? '取消静音' : '静音');
+      }
+      if (dom.volumeValue) dom.volumeValue.textContent = Math.round(state.audioVolume * 100) + '%';
+    }
+
+    function removeAudioUnlockListeners() {
+      if (!state.audioGestureBound) return;
+      doc.removeEventListener('pointerdown', onFirstAudioGesture, true);
+      doc.removeEventListener('keydown', onFirstAudioGesture, true);
+      doc.removeEventListener('touchstart', onFirstAudioGesture, true);
+      state.audioGestureBound = false;
+    }
+
+    function attemptStartBgm() {
+      if (!dom.audio || state.disposed || state.audioMuted) return false;
+      applyAudioState();
+      var played = null;
+      try {
+        played = dom.audio.play();
+      } catch (error) {
+        state.audioError = true;
+        return false;
+      }
+      if (played && typeof played.then === 'function') {
+        played.then(function () {
+          if (state.disposed) return;
+          state.audioUnlocked = true;
+          state.audioError = false;
+          removeAudioUnlockListeners();
+          updateAudioUi();
+        }, function () {
+          // Autoplay was still blocked (or the load was interrupted); keep the
+          // one-time gesture listeners so the next click/key can try again.
+        });
+      } else {
+        state.audioUnlocked = true;
+        state.audioError = false;
+        removeAudioUnlockListeners();
+        updateAudioUi();
+      }
+      return true;
+    }
+
+    function onFirstAudioGesture() {
+      if (state.disposed) return;
+      if (state.audioMuted) {
+        // The user has now interacted; a later click on "取消静音" may start playback.
+        state.audioUnlocked = true;
+        removeAudioUnlockListeners();
+        updateAudioUi();
+        return;
+      }
+      attemptStartBgm();
+    }
+
+    function syncAudioDuck() {
+      if (!dom.audio) return;
+      var shouldDuck = state.openingOpen || state.modalOpen || state.rewardCardOpen || state.gameOverOpen;
+      if (state.audioDucked === shouldDuck) return;
+      state.audioDucked = shouldDuck;
+      applyAudioState();
+    }
+
+    function setAudioMuted(muted) {
+      var next = !!muted;
+      if (state.audioMuted === next) {
+        applyAudioState();
+        updateAudioUi();
+        return;
+      }
+      if (!state.audioUnlocked) {
+        state.audioUnlocked = true;
+        removeAudioUnlockListeners();
+      }
+      state.audioMuted = next;
+      applyAudioState();
+      if (next) {
+        try { dom.audio.pause(); } catch (error) { state.audioError = true; }
+      } else {
+        attemptStartBgm();
+      }
+      updateAudioUi();
+      writeAudioPrefs();
+    }
+
+    function changeAudioVolume(delta) {
+      var next = Math.round(Math.max(0, Math.min(1, state.audioVolume + delta)) * 100) / 100;
+      if (next === state.audioVolume) {
+        updateAudioUi();
+        return;
+      }
+      state.audioVolume = next;
+      applyAudioState();
+      updateAudioUi();
+      writeAudioPrefs();
+    }
+
+    function onMuteClick(event) {
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
+      setAudioMuted(!state.audioMuted);
+    }
+
+    function onVolumeDownClick(event) {
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
+      changeAudioVolume(-AUDIO_VOLUME_STEP);
+    }
+
+    function onVolumeUpClick(event) {
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
+      changeAudioVolume(AUDIO_VOLUME_STEP);
+    }
+
+    function getAudioContext() {
+      if (state.audioContext) return state.audioContext;
+      var Ctor = global.AudioContext || global.webkitAudioContext;
+      if (!Ctor) return null;
+      try {
+        state.audioContext = new Ctor();
+        state.audioError = false;
+      } catch (error) {
+        state.audioError = true;
+        return null;
+      }
+      return state.audioContext;
+    }
+
+    function playTone(context, frequency, startOffset, duration, peakGain, waveform) {
+      var start = context.currentTime + startOffset;
+      var oscillator = context.createOscillator();
+      var gain = context.createGain();
+      oscillator.type = waveform;
+      oscillator.frequency.setValueAtTime(frequency, start);
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.exponentialRampToValueAtTime(Math.max(0.0001, peakGain), start + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + duration);
+      oscillator.connect(gain);
+      gain.connect(context.destination);
+      oscillator.start(start);
+      oscillator.stop(start + duration + 0.04);
+    }
+
+    function playSfx(kind) {
+      if (state.audioMuted || state.audioVolume <= 0) return false;
+      var context = getAudioContext();
+      if (!context) return false;
+      if (context.state === 'suspended' && typeof context.resume === 'function') {
+        try {
+          var resumed = context.resume();
+          if (resumed && typeof resumed.catch === 'function') resumed.catch(function () {});
+        } catch (error) { /* audio context may be unavailable */ }
+      }
+      var master = state.audioVolume;
+      var sequences = {
+        correct: {
+          waveform: 'triangle',
+          notes: [
+            { f: 659.25, t: 0, d: 0.10, g: 0.34 },
+            { f: 880.0, t: 0.075, d: 0.14, g: 0.36 }
+          ]
+        },
+        chest: {
+          waveform: 'triangle',
+          notes: [
+            { f: 523.25, t: 0.02, d: 0.08, g: 0.3 },
+            { f: 659.25, t: 0.085, d: 0.09, g: 0.3 },
+            { f: 783.99, t: 0.16, d: 0.16, g: 0.34 }
+          ]
+        },
+        clear: {
+          waveform: 'triangle',
+          notes: [
+            { f: 523.25, t: 0.0, d: 0.16, g: 0.3 },
+            { f: 659.25, t: 0.12, d: 0.16, g: 0.3 },
+            { f: 783.99, t: 0.24, d: 0.18, g: 0.32 },
+            { f: 1046.5, t: 0.38, d: 0.34, g: 0.36 }
+          ]
+        }
+      };
+      var sequence = sequences[kind];
+      if (!sequence) return false;
+      try {
+        for (var i = 0; i < sequence.notes.length; i++) {
+          var note = sequence.notes[i];
+          playTone(context, note.f, note.t, note.d, note.g * master, sequence.waveform);
+        }
+        state.audioSfxCounts[kind] = (state.audioSfxCounts[kind] || 0) + 1;
+        return true;
+      } catch (error) {
+        state.audioError = true;
+        return false;
+      }
+    }
+
+    function initAudio() {
+      var prefs = readAudioPrefs();
+      if (prefs) {
+        state.audioMuted = !!prefs.muted;
+        state.audioVolume = prefs.volume;
+      }
+      applyAudioState();
+      updateAudioUi();
+      doc.addEventListener('pointerdown', onFirstAudioGesture, true);
+      doc.addEventListener('keydown', onFirstAudioGesture, true);
+      doc.addEventListener('touchstart', onFirstAudioGesture, true);
+      state.audioGestureBound = true;
     }
 
     function readSavedProgress() {
@@ -1984,7 +2295,7 @@
       return true;
     }
 
-    function openGameOver(triggerChestId) {
+    function openGameOver(triggerChestId, silent) {
       if (state.disposed) return false;
       if (state.modalOpen) closePuzzle();
       state.openingOpen = false;
@@ -2029,6 +2340,7 @@
       hideToast();
       lockInput();
       focusElement(dom.restartButton);
+      if (!silent) playSfx('clear');
       saveProgress();
       return true;
     }
@@ -2131,6 +2443,7 @@
         return;
       }
       if (event.type !== 'opened' || state.restoring) return;
+      playSfx('chest');
       var progress = treasures.getProgress();
       state.attempts = Math.max(state.attempts, progress.opened);
       updateHud();
@@ -2161,7 +2474,7 @@
       if (state.completed) {
         state.started = true;
         var fragments = progress.fragments;
-        openGameOver(fragments.length ? fragments[fragments.length - 1].chestId : null);
+        openGameOver(fragments.length ? fragments[fragments.length - 1].chestId : null, true);
       } else if (state.started) {
         refreshPrompt();
       } else {
@@ -2266,12 +2579,14 @@
     }
 
     function lockInput() {
+      syncAudioDuck();
       if (state.inputLocked) return;
       state.baseGetAxes = input.getAxes;
       input.getAxes = function () { return { x: 0, z: 0 }; };
       state.inputLocked = true;
       if (typeof input.clear === 'function') input.clear();
       if (cameraRig && typeof cameraRig.cancelDrag === 'function') cameraRig.cancelDrag();
+      syncAudioDuck();
     }
 
     function unlockInput() {
@@ -2281,6 +2596,7 @@
         state.inputLocked = false;
       }
       if (typeof input.clear === 'function') input.clear();
+      syncAudioDuck();
     }
 
     function openPuzzle(chestId) {
@@ -2391,6 +2707,7 @@
       // exactly once per chest, so a repeated correct answer cannot award twice.
       // Its subscribed 'opened' event closes this puzzle, updates the HUD/save and
       // opens the reward card (or the Game Over screen for the fifth chest).
+      playSfx('correct');
       var firstOpen = treasures.openChest(state.modalChestId);
       if (!firstOpen) {
         state.solved = true;
@@ -2573,11 +2890,15 @@
     dom.rewardContinue.addEventListener('click', onRewardContinueClick);
     dom.restartButton.addEventListener('click', onRestartClick);
     dom.gameOverReset.addEventListener('click', onRestartClick);
+    dom.muteButton.addEventListener('click', onMuteClick);
+    dom.volumeDown.addEventListener('click', onVolumeDownClick);
+    dom.volumeUp.addEventListener('click', onVolumeUpClick);
     global.addEventListener('pagehide', onPageHide);
     doc.addEventListener('visibilitychange', onVisibilityChange);
     var cbi;
     for (cbi = 0; cbi < dom.closeButtons.length; cbi++) dom.closeButtons[cbi].addEventListener('click', onCloseClick);
 
+    initAudio();
     var unsubscribeTreasure = null;
     if (typeof treasures.subscribe === 'function') unsubscribeTreasure = treasures.subscribe(onTreasureEvent);
     restoreProgress();
@@ -2632,12 +2953,40 @@
         finalAccuracy: dom.finalAccuracy.textContent,
         finalFragments: dom.finalFragments.textContent,
         confettiPieceCount: dom.confetti ? dom.confetti.children.length : 0,
-        saveKey: SAVE_STORAGE_KEY
+        saveKey: SAVE_STORAGE_KEY,
+        audioVolume: state.audioVolume,
+        audioMuted: state.audioMuted,
+        audioDucked: state.audioDucked,
+        audioUnlocked: state.audioUnlocked,
+        audioPlaying: dom.audio ? !dom.audio.paused : false,
+        audioReadyState: dom.audio ? dom.audio.readyState : 0,
+        audioSrc: dom.audio ? dom.audio.src : '',
+        audioContextCreated: !!state.audioContext,
+        audioGestureBound: state.audioGestureBound,
+        audioError: state.audioError,
+        audioPrefsKey: AUDIO_STORAGE_KEY,
+        sfxCounts: {
+          correct: state.audioSfxCounts.correct || 0,
+          chest: state.audioSfxCounts.chest || 0,
+          clear: state.audioSfxCounts.clear || 0
+        }
       };
     }
 
     function dispose() {
       if (state.disposed) return;
+      if (state.started && !state.restoring) saveProgress();
+      removeAudioUnlockListeners();
+      if (dom.audio) {
+        try { dom.audio.pause(); } catch (error) { /* dispose is best-effort */ }
+      }
+      if (state.audioContext && typeof state.audioContext.close === 'function') {
+        try {
+          var closingAudio = state.audioContext.close();
+          if (closingAudio && typeof closingAudio.catch === 'function') closingAudio.catch(function () {});
+        } catch (error) { /* ignore unavailable audio context */ }
+      }
+      state.audioContext = null;
       state.disposed = true;
       if (state.inputLocked) {
         input.getAxes = state.baseGetAxes;
@@ -2650,6 +2999,8 @@
       }
       if (typeof input.clear === 'function') input.clear();
       global.removeEventListener('keydown', onKeyDown);
+      global.removeEventListener('pagehide', onPageHide);
+      doc.removeEventListener('visibilitychange', onVisibilityChange);
       dom.prompt.removeEventListener('click', onPromptClick);
       dom.form.removeEventListener('submit', onSubmit);
       dom.hintButtons.removeEventListener('click', onHintClick);
@@ -2662,6 +3013,9 @@
       dom.rewardContinue.removeEventListener('click', onRewardContinueClick);
       dom.restartButton.removeEventListener('click', onRestartClick);
       dom.gameOverReset.removeEventListener('click', onRestartClick);
+      dom.muteButton.removeEventListener('click', onMuteClick);
+      dom.volumeDown.removeEventListener('click', onVolumeDownClick);
+      dom.volumeUp.removeEventListener('click', onVolumeUpClick);
       for (var di = 0; di < dom.closeButtons.length; di++) dom.closeButtons[di].removeEventListener('click', onCloseClick);
       if (typeof unsubscribeTreasure === 'function') unsubscribeTreasure();
       state.openingOpen = false;
@@ -2686,6 +3040,8 @@
       if (dom.opening.parentNode) dom.opening.parentNode.removeChild(dom.opening);
       if (dom.reward.parentNode) dom.reward.parentNode.removeChild(dom.reward);
       if (dom.gameOver.parentNode) dom.gameOver.parentNode.removeChild(dom.gameOver);
+      if (dom.audioControls.parentNode) dom.audioControls.parentNode.removeChild(dom.audioControls);
+      if (dom.audio.parentNode) dom.audio.parentNode.removeChild(dom.audio);
       if (dom.style.parentNode) dom.style.parentNode.removeChild(dom.style);
     }
 
@@ -2706,6 +3062,7 @@
           var whole = Math.floor(state.elapsedSeconds);
           if (whole !== state.lastSavedSecond) saveProgress();
         }
+        syncAudioDuck();
         refreshPrompt();
       },
       dispose: dispose
