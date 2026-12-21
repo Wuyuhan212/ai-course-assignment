@@ -11,14 +11,14 @@
  *   图书馆          (    75,   40.8)  19×14  h=12.5  rot=0  [library]
  *   体育馆          ( -61.8,   19.5)  14×24  h=13.5  rot=0  [sports]
  *   游泳馆          ( -75.9,     21)  9×20  h=8.5  rot=0  [sports]
- *   化学楼          ( -39.6,   15.6)  20×8.5  h=6.8  rot=0  [academic]
+ *   数学学院          ( -39.6,   15.6)  20×8.5  h=6.8  rot=0  [academic]
  *   岁月湖餐厅        (  -5.4,   20.4)  18×9.5  h=6  rot=0  [dining]
  *   校医院          (     9,  -37.5)  18×12  h=7  rot=0  [medical]
  *   荔园学生宿舍A栋     (   -36,  -46.5)  10×4  h=6  rot=0  [dorm]
  *   荔园学生宿舍B栋     (   -24,  -42.6)  10×4  h=6  rot=0  [dorm]
  *   荔园学生宿舍C栋     ( -13.2,  -38.4)  10×4  h=6  rot=0  [dorm]
  *   榕园学生宿舍       ( -70.5,  -25.5)  15×9  h=6  rot=0  [dorm]
- *   伍舜德学术交流中心    ( 145.5,     45)  15×9.5  h=7  rot=0  [academic]
+ *   学术交流中心    ( 145.5,     45)  15×9.5  h=7  rot=0  [academic]
  * 水系：若海(polygon)；隐湖(polygon)；沕水(ellipse x=-105.3,z=12.3,rx=10.8,rz=17.5)；慧池(ellipse x=78.3,z=59.7,rx=17.4,rz=11.55)
  * 运动场：东田径场(ellipse x=18.6,z=-5.4)；西田径场(ellipse x=-125.4,z=0.6)；足球场(rect x=-37.8,z=-7.2)
  * 道路：逸仙大道(4.4宽, 13点)；若海环湖路(3.6宽, 15点)；林荫路(4宽, 17点)；学堂路(3.4宽, 5点)；荔园路(3宽, 3点)
@@ -388,7 +388,7 @@
     },
     {
       "id": "chemistry",
-      "name": "化学楼",
+      "name": "数学学院",
       "category": "academic",
       "walkable": false,
       "x": -39.6,
@@ -542,7 +542,7 @@
     },
     {
       "id": "wu-shunde-center",
-      "name": "伍舜德学术交流中心",
+      "name": "学术交流中心",
       "category": "academic",
       "walkable": false,
       "x": 145.5,
@@ -1557,7 +1557,7 @@
       "id": "npc-coach",
       "name": "体育老师",
       "role": "coach",
-      "hintFocus": "足球场、化学楼与体育馆周边",
+      "hintFocus": "足球场、数学学院与体育馆周边",
       "speed": 3.8,
       "strideLength": 1.75,
       "look": {
