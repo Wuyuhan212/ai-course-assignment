@@ -962,9 +962,13 @@
     '.campus-final-fragment { padding: 8px 9px 9px; border: 1px solid rgba(247, 216, 139, 0.24); border-radius: 11px; background: rgba(247, 216, 139, 0.06); color: #fff1cc; font-size: 13px; font-weight: 600; text-align: center; }',
     '.campus-final-fragment span { display: block; margin-top: 1px; color: #9cc9bb; font-size: 10.5px; font-weight: 400; }',
     '.campus-gameover__attempts { margin: 10px 0 0; color: #9fb9b3; font-size: 11.5px; line-height: 1.6; }',
-    '.campus-gameover__assessment { margin: 13px 0 0; padding: 10px 12px; border: 1px solid rgba(143, 227, 194, 0.28); border-radius: 12px; background: rgba(6, 25, 29, 0.6); color: #e0fff4; font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }',
+    '.campus-gameover__assessment { margin: 13px 0 0; padding: 11px 13px 12px; border: 1px solid rgba(143, 227, 194, 0.3); border-radius: 12px; background: rgba(6, 25, 29, 0.62); color: #e0fff4; }',
+    '.campus-gameover__assessment-title { display: flex; align-items: center; gap: 6px; margin: 0 0 4px; color: #f7d88b; font-size: 11.5px; font-weight: 700; letter-spacing: 0.12em; }',
+    '.campus-gameover__assessment-title::before { content: "◆"; color: #8fe3c2; font-size: 8px; }',
+    '.campus-gameover__assessment-text { margin: 0; color: inherit; font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }',
     '.campus-gameover__assessment[data-state="loading"] { border-color: rgba(182, 225, 212, 0.18); color: #b8d4cc; }',
     '.campus-gameover__assessment[data-state="error"] { border-color: rgba(255, 179, 157, 0.45); background: rgba(255, 125, 104, 0.08); color: #ffd2c6; }',
+    '.campus-gameover__assessment[data-state="error"] .campus-gameover__assessment-title { color: #ffb39d; }',
     '.campus-gameover__assessment[data-state="success"] { border-color: rgba(143, 227, 194, 0.42); }',
     '.campus-gameover__actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 10px; margin-top: 16px; }',
     '.campus-gameover__hint { margin: 10px 0 0; color: #8daba4; font-size: 11.5px; text-align: right; }',
@@ -1538,7 +1542,10 @@
       '  <h3 class="campus-gameover__fragments-title">✦ 星图碎片 / 道具</h3>',
       '  <ul id="campus-final-fragment-list" class="campus-final-fragments"></ul>',
       '  <p id="campus-final-attempts" class="campus-gameover__attempts"></p>',
-      '  <p id="campus-final-assessment" class="campus-gameover__assessment" role="status" aria-live="polite" hidden></p>',
+      '  <section id="campus-gameover-assessment" class="campus-gameover__assessment" aria-labelledby="campus-gameover-assessment-title" hidden>',
+      '    <h3 id="campus-gameover-assessment-title" class="campus-gameover__assessment-title">本局评估</h3>',
+      '    <p id="campus-final-assessment" class="campus-gameover__assessment-text" role="status" aria-live="polite"></p>',
+      '  </section>',
       '  <div class="campus-gameover__actions">',
       '    <button type="button" id="campus-gameover-reset" class="campus-screen__ghost">重置进度</button>',
       '    <button type="button" id="campus-restart" class="campus-screen__primary">重新开始</button>',
@@ -1630,6 +1637,8 @@
       finalFragments: doc.getElementById('campus-final-fragments'),
       finalFragmentList: doc.getElementById('campus-final-fragment-list'),
       finalAttempts: doc.getElementById('campus-final-attempts'),
+      assessmentCard: doc.getElementById('campus-gameover-assessment'),
+      assessmentTitle: doc.getElementById('campus-gameover-assessment-title'),
       finalAssessment: doc.getElementById('campus-final-assessment'),
       restartButton: doc.getElementById('campus-restart'),
       gameOverReset: doc.getElementById('campus-gameover-reset'),
@@ -1749,7 +1758,8 @@
         !dom.openingSkip || !dom.reward || !dom.rewardFragment || !dom.rewardTitle || !dom.rewardFeedback ||
         !dom.rewardText || !dom.rewardProgress || !dom.rewardContinue || !dom.gameOver || !dom.gameOverTitle ||
         !dom.gameOverEnding || !dom.gameOverFinalStage || !dom.finalProgress || !dom.finalTime ||
-        !dom.finalAccuracy || !dom.finalFragments || !dom.finalFragmentList || !dom.finalAttempts || !dom.finalAssessment ||
+        !dom.finalAccuracy || !dom.finalFragments || !dom.finalFragmentList || !dom.finalAttempts ||
+        !dom.assessmentCard || !dom.assessmentTitle || !dom.finalAssessment ||
         !dom.restartButton || !dom.gameOverReset || !dom.confetti ||
         dom.closeButtons.length === 0) {
       if (prompt.parentNode) prompt.parentNode.removeChild(prompt);
@@ -2292,11 +2302,11 @@
       abortAssessmentRequest();
       assessment.state = 'idle';
       assessment.result = null;
-      if (dom.finalAssessment) {
-        dom.finalAssessment.hidden = true;
-        dom.finalAssessment.textContent = '';
-        dom.finalAssessment.removeAttribute('data-state');
+      if (dom.assessmentCard) {
+        dom.assessmentCard.hidden = true;
+        dom.assessmentCard.removeAttribute('data-state');
       }
+      if (dom.finalAssessment) dom.finalAssessment.textContent = '';
     }
 
     function showAssessmentFailure(token) {
@@ -2305,19 +2315,19 @@
       abortAssessmentRequest();
       assessment.state = 'error';
       assessment.result = null;
-      dom.finalAssessment.hidden = false;
-      dom.finalAssessment.setAttribute('data-state', 'error');
+      dom.assessmentCard.hidden = false;
+      dom.assessmentCard.setAttribute('data-state', 'error');
       dom.finalAssessment.textContent =
-        '本局评估暂不可用：本地推理后端未启动或请求失败。请确认 http://127.0.0.1:8000 可访问；不影响重新开始。';
+        '本局评估暂不可用：模型服务未连接（本地推理后端未启动或请求失败）。请确认 http://127.0.0.1:8000 可访问；不影响重新开始。';
     }
 
     function startAssessment() {
       clearAssessmentDisplay();
       var token = assessment.requestId;
       assessment.state = 'loading';
-      dom.finalAssessment.hidden = false;
-      dom.finalAssessment.setAttribute('data-state', 'loading');
-      dom.finalAssessment.textContent = '正在请求本局评估…';
+      dom.assessmentCard.hidden = false;
+      dom.assessmentCard.setAttribute('data-state', 'loading');
+      dom.finalAssessment.textContent = '正在连接本地模型服务，获取本局评估…';
       var features = buildFeatureVector();
       if (typeof global.fetch !== 'function') {
         showAssessmentFailure(token);
@@ -2376,7 +2386,7 @@
         var latencyText = assessment.result.latencyMs < 1
           ? assessment.result.latencyMs.toFixed(3)
           : assessment.result.latencyMs.toFixed(2);
-        dom.finalAssessment.setAttribute('data-state', 'success');
+        dom.assessmentCard.setAttribute('data-state', 'success');
         dom.finalAssessment.textContent =
           '本局评估：' + assessment.result.prediction +
           '，置信度 ' + (assessment.result.confidence * 100).toFixed(1) + '%' +
@@ -3184,7 +3194,7 @@
           confidence: assessment.result ? assessment.result.confidence : null,
           latencyMs: assessment.result ? assessment.result.latencyMs : null,
           model: assessment.result ? assessment.result.model : null,
-          text: dom.finalAssessment.hidden ? null : dom.finalAssessment.textContent
+          text: dom.assessmentCard.hidden ? null : dom.finalAssessment.textContent
         },
         confettiPieceCount: dom.confetti ? dom.confetti.children.length : 0,
         saveKey: SAVE_STORAGE_KEY,
