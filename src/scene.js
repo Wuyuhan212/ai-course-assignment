@@ -1814,7 +1814,30 @@
       sideNet.name = sideNetNames[sn];
       group.add(sideNet);
     }
-    group.userData = { kind: 'football-goal', decorative: true };
+    // M5-1: static collision for the solid frame only. The player collision world
+    // is 2D (XZ), so the vertical posts/supports and the crossbar contribute their
+    // ground footprint; no goal or field bounding box is registered. The pitch,
+    // the surrounding roads, NPC routes and all five chests stay outside these
+    // thin frame strips.
+    var frameColliders = [];
+    function addFrameCollider(name, localX, localZ, width, depth) {
+      frameColliders.push({
+        id: group.name + ':' + name,
+        name: name,
+        x: group.position.x + localX,
+        z: group.position.z + localZ,
+        width: width,
+        depth: depth,
+        rotationY: 0
+      });
+    }
+    addFrameCollider('post-left', 0, -GOAL_WIDTH / 2, 0.12, 0.12);
+    addFrameCollider('post-right', 0, GOAL_WIDTH / 2, 0.12, 0.12);
+    addFrameCollider('crossbar', 0, 0, 0.12, GOAL_WIDTH + 0.12);
+    addFrameCollider('support-left', side * GOAL_DEPTH / 2, -GOAL_WIDTH / 2, GOAL_DEPTH, 0.08);
+    addFrameCollider('support-right', side * GOAL_DEPTH / 2, GOAL_WIDTH / 2, GOAL_DEPTH, 0.08);
+    addFrameCollider('back-bar', side * GOAL_DEPTH, 0, 0.08, GOAL_WIDTH);
+    group.userData = { kind: 'football-goal', decorative: true, colliders: frameColliders };
     return group;
   }
 
@@ -2062,11 +2085,13 @@
   }
 
   // ---- M4-5: procedural low-poly campus greenery (trees, shrubs, flower beds, lawn patches) ----
-  // Everything here is decoration only: no geometry or data from this block is passed
-  // to src/collision.js, and the placement search keeps a generous margin around every
-  // existing building, entrance, road, water body, field, plaza, NPC loop, chest, the
-  // player spawn and the initial third-person camera corridor. The same deterministic
-  // seed always produces the same planting layout; no external model/texture is used.
+  // Everything here is decorative, and only the solid tree trunks and flower-bed
+  // border rings are exposed to src/collision.js (M5-1). Low flower cups, blossoms,
+  // lawn patches and the whole canopy stay non-colliding. The placement search keeps
+  // a generous margin around every existing building, entrance, road, water body,
+  // field, plaza, NPC loop, chest, the player spawn and the initial third-person
+  // camera corridor. The same deterministic seed always produces the same planting
+  // layout; no external model/texture is used.
   var VEGETATION_CONFIG = Object.freeze({
     seed: 'm4-5-campus-green-scenery-v3',
     broadleafCount: 84,
@@ -2341,6 +2366,7 @@
     var bounds = data.bounds;
     var group = new THREE.Group();
     group.name = 'CampusGreenery';
+    var staticColliders = { circles: [], boxes: [] };
 
     function samplePoint() {
       return {
@@ -2604,8 +2630,17 @@
       }
     }
 
-    trees.forEach(function (tree) {
+    trees.forEach(function (tree, treeIndex) {
       s = tree.size;
+      // Collision follows the visible trunk base (CylinderGeometry bottom radius
+      // 0.24, scaled by the same X/Z factor as the trunk mesh), plus a 0.02
+      // cushion. The canopy is never part of the collider.
+      staticColliders.circles.push({
+        id: 'tree:' + treeIndex,
+        x: tree.x,
+        z: tree.z,
+        radius: 0.24 * s * (tree.species === 'conifer' ? 0.85 : 1) + 0.02
+      });
       if (tree.species === 'conifer') {
         trunkH = 2.1 * s;
         trunkItems.push({ matrix: vegetationMatrix(THREE, tree.x, trunkH / 2, tree.z, 0.85 * s, trunkH, 0.85 * s, tree.yaw) });
@@ -2641,7 +2676,7 @@
       });
     });
 
-    beds.forEach(function (bed) {
+    beds.forEach(function (bed, bedIndex) {
       var bedCos = Math.cos(bed.yaw);
       var bedSin = Math.sin(bed.yaw);
       var innerHalfX = bed.length / 2 - wallW - 0.025;
@@ -2649,6 +2684,18 @@
 
       function bedLocalX(lx, lz) { return bed.x + lx * bedCos + lz * bedSin; }
       function bedLocalZ(lx, lz) { return bed.z - lx * bedSin + lz * bedCos; }
+
+      function addBedCollider(name, localX, localZ, width, depth) {
+        staticColliders.boxes.push({
+          id: 'flower-bed:' + bedIndex + ':' + name,
+          name: name,
+          x: bedLocalX(localX, localZ),
+          z: bedLocalZ(localX, localZ),
+          width: width,
+          depth: depth,
+          rotationY: bed.yaw
+        });
+      }
 
       function addBorderSegment(localX, localZ, sx, sy, sz, y, color) {
         borderItems.push({
@@ -2670,6 +2717,12 @@
       var outerLength = bed.length + capOverhang * 2;
       var outerWidth = bed.width + capOverhang * 2;
       var capY = groundY + wallH + capH / 2;
+      // Only the raised stone border ring is solid. Four thin OBB strips match the
+      // outer coping edges; the soil, leaf cups and blossoms inside are untouched.
+      addBedCollider('border-north', 0, outerWidth / 2 - capW / 2, outerLength, capW);
+      addBedCollider('border-south', 0, -outerWidth / 2 + capW / 2, outerLength, capW);
+      addBedCollider('border-east', outerLength / 2 - capW / 2, 0, capW, outerWidth - capW * 2);
+      addBedCollider('border-west', -outerLength / 2 + capW / 2, 0, capW, outerWidth - capW * 2);
       addBorderSegment(0, outerWidth / 2 - capW / 2, outerLength, capH, capW, capY, bed.copingColor);
       addBorderSegment(0, -outerWidth / 2 + capW / 2, outerLength, capH, capW, capY, bed.copingColor);
       addBorderSegment(outerLength / 2 - capW / 2, 0, capW, capH, outerWidth - capW * 2, capY, bed.copingColor);
@@ -2724,8 +2777,14 @@
     }
     group.userData = {
       kind: 'decorative-vegetation',
-      collision: false,
+      collision: 'partial',
+      collisionScope: 'tree-trunks-and-flower-bed-borders',
       walkable: true,
+      staticColliders: staticColliders,
+      colliderCounts: {
+        treeTrunks: staticColliders.circles.length,
+        flowerBedBorderBoxes: staticColliders.boxes.length
+      },
       counts: {
         trees: trees.length,
         broadleaf: broadleafCount,
@@ -3254,9 +3313,26 @@
     });
     scene.add(buildingGroup);
 
-    // ---- M4-5: decorative low-poly greenery (no collision entries are registered) ----
+    // ---- M4-5: decorative low-poly greenery (M5-1 registers only solid trunks/beds) ----
     var vegetationGroup = buildVegetationGroup(THREE, data);
     scene.add(vegetationGroup);
+
+    // M5-1: the player collision world reads these simple static colliders from
+    // scene.userData. Goal frames, tree trunks and flower-bed border strips are
+    // included; roads, plazas, fields, low flower cups and lawns stay walkable.
+    var staticColliders = { circles: [], boxes: [] };
+    fieldGroup.traverse(function (object) {
+      if (object.userData && object.userData.kind === 'football-goal' &&
+          Array.isArray(object.userData.colliders)) {
+        Array.prototype.push.apply(staticColliders.boxes, object.userData.colliders);
+      }
+    });
+    var vegetationColliders = vegetationGroup.userData.staticColliders;
+    if (vegetationColliders) {
+      Array.prototype.push.apply(staticColliders.circles, vegetationColliders.circles);
+      Array.prototype.push.apply(staticColliders.boxes, vegetationColliders.boxes);
+    }
+    scene.userData.staticColliders = staticColliders;
 
     // ---- Five fixed chest placeholders (coordinates read from data.chests; never generated at runtime) ----
     var chestGroup = new THREE.Group();
@@ -3436,6 +3512,7 @@
         labels: labelGroup
       }),
       data: data,
+      staticColliders: staticColliders,
       style: STYLE,
       skyTexture: skyTexture,
       buildingMeshes: Object.freeze(buildingMeshes),
