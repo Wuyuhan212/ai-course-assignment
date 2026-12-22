@@ -747,7 +747,7 @@
     hint.setAttribute('role', 'note');
     hint.setAttribute('aria-label', '操作提示：W A S D 或方向键移动，鼠标拖动环绕，滚轮缩放，可勾选碰撞体调试显示');
     hint.innerHTML =
-      '<span class="campus-player-hint__stage">M1-3 平滑相机</span>' +
+      '<span class="campus-player-hint__stage">操作提示</span>' +
       '<span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> / <kbd>方向键</kbd> 移动</span>' +
       '<span class="campus-player-hint__sep" aria-hidden="true">·</span>' +
       '<span>鼠标拖动 环绕</span>' +
