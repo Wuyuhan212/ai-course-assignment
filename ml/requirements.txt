@@ -1,0 +1,7 @@
+# M6-1 模拟日志生成与多模型训练依赖（在 VS Code 的 Python 环境中安装）
+# 可选：安装 torch 后 train_models.py 会额外训练 PyTorch 小 MLP；未安装会自动跳过并注明。
+numpy>=1.23
+pandas>=1.5
+scikit-learn>=1.2
+matplotlib>=3.6
+torch>=2.0  # 可选
