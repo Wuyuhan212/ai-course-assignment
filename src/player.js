@@ -747,7 +747,7 @@
     hint.setAttribute('role', 'note');
     hint.setAttribute('aria-label', '操作提示：W A S D 或方向键移动，鼠标拖动环绕，滚轮缩放，可勾选碰撞体调试显示');
     hint.innerHTML =
-      '<span class="campus-player-hint__stage">M1-3 平滑相机</span>' +
+      '<span class="campus-player-hint__stage">操作提示</span>' +
       '<span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> / <kbd>方向键</kbd> 移动</span>' +
       '<span class="campus-player-hint__sep" aria-hidden="true">·</span>' +
       '<span>鼠标拖动 环绕</span>' +
@@ -776,9 +776,6 @@
       labelAdapter: null,
       hint: null,
       collisionToggle: null,
-      eyebrow: null,
-      previousEyebrow: null,
-      previousTitle: null,
 
       init: function (ctx) {
         if (hooks.player) return;
@@ -822,13 +819,6 @@
         ctx.playerCamera = rig;
         ctx.playerInput = input;
         ctx.playerCollision = player.collision;
-
-        var eyebrow = document.querySelector('.scene-title__eyebrow');
-        hooks.eyebrow = eyebrow;
-        hooks.previousEyebrow = eyebrow ? eyebrow.textContent : null;
-        hooks.previousTitle = document.title;
-        document.title = '校园寻宝：星图谜踪 · M1-3 相机平滑跟随与防穿地';
-        if (eyebrow) eyebrow.textContent = '✦ M1-3 · 相机平滑跟随与防穿地';
       },
 
       update: function (deltaSeconds, elapsedSeconds, ctx) {
@@ -857,8 +847,6 @@
         if (ctx.playerCollision && hooks.player && ctx.playerCollision === hooks.player.collision) ctx.playerCollision = null;
         if (hooks.player) hooks.player.dispose();
         if (hooks.hint) hooks.hint.dispose();
-        if (hooks.eyebrow) hooks.eyebrow.textContent = hooks.previousEyebrow;
-        if (typeof hooks.previousTitle === 'string') document.title = hooks.previousTitle;
         if (ctx.player === hooks.player) ctx.player = null;
         if (ctx.playerCamera === hooks.cameraRig) ctx.playerCamera = null;
         if (ctx.playerInput === hooks.input) ctx.playerInput = null;
@@ -868,9 +856,6 @@
         hooks.player = null;
         hooks.hint = null;
         hooks.collisionToggle = null;
-        hooks.eyebrow = null;
-        hooks.previousEyebrow = null;
-        hooks.previousTitle = null;
       }
     };
     return hooks;

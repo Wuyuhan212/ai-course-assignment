@@ -3413,12 +3413,6 @@
     data.chests.forEach(function (c) { addLabel('宝箱 ' + c.order, c.x, 8.4, c.z, 4.2, { background: 'rgba(52, 34, 6, 0.86)', border: 'rgba(255, 211, 105, 0.8)', color: '#ffe9a6' }); });
     scene.add(labelGroup);
 
-    // Small HUD hint update (index.html's title text itself is untouched).
-    var eyebrow = document.querySelector('.scene-title__eyebrow');
-    if (eyebrow && data.meta && data.meta.stage === 'M0-2') {
-      eyebrow.textContent = '✦ M0-2 · 灰盒校园布局';
-    }
-
     var disposed = false;
 
     function resize(width, height, pixelRatio) {
