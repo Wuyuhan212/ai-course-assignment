@@ -78,6 +78,80 @@
   var AUDIO_DEFAULT_VOLUME = 0.25;
   var AUDIO_DUCK_FACTOR = 0.28;
   var AUDIO_VOLUME_STEP = 0.05;
+  var INFERENCE_ENDPOINT = 'http://127.0.0.1:8000/predict';
+  var INFERENCE_TIMEOUT_MS = 3500;
+
+  // M6-2: only lightweight, in-memory counters. Nothing here is persisted or
+  // fed back into gameplay; existing save data and puzzle/treasure behavior stay intact.
+  function createGameTelemetry() {
+    var counters = {
+      wrongAnswers: 0,
+      npcTalks: 0,
+      hintsUsed: 0,
+      restarts: 0,
+      moveDistance: 0,
+      lastX: null,
+      lastZ: null
+    };
+
+    return {
+      recordWrongAnswer: function () {
+        counters.wrongAnswers += 1;
+      },
+      setWrongAnswers: function (value) {
+        var count = Math.floor(Number(value));
+        counters.wrongAnswers = isFinite(count) && count > 0 ? count : 0;
+      },
+      recordNpcTalk: function () {
+        counters.npcTalks += 1;
+      },
+      recordHintUsed: function () {
+        counters.hintsUsed += 1;
+      },
+      noteRestart: function () {
+        counters.restarts += 1;
+        counters.wrongAnswers = 0;
+        counters.npcTalks = 0;
+        counters.hintsUsed = 0;
+        counters.moveDistance = 0;
+        counters.lastX = null;
+        counters.lastZ = null;
+      },
+      updateMovement: function (player, active) {
+        var position = player && player.position;
+        if (!position || !isFinite(position.x) || !isFinite(position.z)) {
+          counters.lastX = null;
+          counters.lastZ = null;
+          return;
+        }
+        if (!active || counters.lastX === null || counters.lastZ === null) {
+          counters.lastX = position.x;
+          counters.lastZ = position.z;
+          return;
+        }
+        var step = Math.hypot(position.x - counters.lastX, position.z - counters.lastZ);
+        if (isFinite(step)) counters.moveDistance += step;
+        counters.lastX = position.x;
+        counters.lastZ = position.z;
+      },
+      getCounters: function () {
+        return {
+          wrongAnswers: counters.wrongAnswers,
+          npcTalks: counters.npcTalks,
+          hintsUsed: counters.hintsUsed,
+          restarts: counters.restarts,
+          moveDistance: counters.moveDistance
+        };
+      }
+    };
+  }
+
+  function ensureGameTelemetry(context) {
+    if (!context.telemetry || typeof context.telemetry.getCounters !== 'function') {
+      context.telemetry = createGameTelemetry();
+    }
+    return context.telemetry;
+  }
 
   function formatDuration(totalSeconds) {
     var seconds = Math.max(0, Math.floor(Number(totalSeconds) || 0));
@@ -888,6 +962,10 @@
     '.campus-final-fragment { padding: 8px 9px 9px; border: 1px solid rgba(247, 216, 139, 0.24); border-radius: 11px; background: rgba(247, 216, 139, 0.06); color: #fff1cc; font-size: 13px; font-weight: 600; text-align: center; }',
     '.campus-final-fragment span { display: block; margin-top: 1px; color: #9cc9bb; font-size: 10.5px; font-weight: 400; }',
     '.campus-gameover__attempts { margin: 10px 0 0; color: #9fb9b3; font-size: 11.5px; line-height: 1.6; }',
+    '.campus-gameover__assessment { margin: 13px 0 0; padding: 10px 12px; border: 1px solid rgba(143, 227, 194, 0.28); border-radius: 12px; background: rgba(6, 25, 29, 0.6); color: #e0fff4; font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }',
+    '.campus-gameover__assessment[data-state="loading"] { border-color: rgba(182, 225, 212, 0.18); color: #b8d4cc; }',
+    '.campus-gameover__assessment[data-state="error"] { border-color: rgba(255, 179, 157, 0.45); background: rgba(255, 125, 104, 0.08); color: #ffd2c6; }',
+    '.campus-gameover__assessment[data-state="success"] { border-color: rgba(143, 227, 194, 0.42); }',
     '.campus-gameover__actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 10px; margin-top: 16px; }',
     '.campus-gameover__hint { margin: 10px 0 0; color: #8daba4; font-size: 11.5px; text-align: right; }',
     '.campus-gameover__hint kbd { display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 20px; padding: 0 6px; border: 1px solid rgba(143, 227, 194, 0.3); border-radius: 5px; background: rgba(143, 227, 194, 0.09); color: #e6fff8; font: 600 10.5px/1 "Cascadia Mono", Consolas, monospace; }',
@@ -1105,6 +1183,7 @@
 
     var config = readInteractionConfig(data);
     var dom = buildDom(doc);
+    var telemetry = ensureGameTelemetry(context);
     var state = {
       disposed: false,
       dialogueNpcId: null,
@@ -1239,6 +1318,7 @@
       dom.dialog.setAttribute('data-hint-level', String(level));
       dom.dialog.hidden = false;
 
+      telemetry.recordNpcTalk();
       lockInput();
       focusElement(dom.card);
       return true;
@@ -1458,6 +1538,7 @@
       '  <h3 class="campus-gameover__fragments-title">✦ 星图碎片 / 道具</h3>',
       '  <ul id="campus-final-fragment-list" class="campus-final-fragments"></ul>',
       '  <p id="campus-final-attempts" class="campus-gameover__attempts"></p>',
+      '  <p id="campus-final-assessment" class="campus-gameover__assessment" role="status" aria-live="polite" hidden></p>',
       '  <div class="campus-gameover__actions">',
       '    <button type="button" id="campus-gameover-reset" class="campus-screen__ghost">重置进度</button>',
       '    <button type="button" id="campus-restart" class="campus-screen__primary">重新开始</button>',
@@ -1549,6 +1630,7 @@
       finalFragments: doc.getElementById('campus-final-fragments'),
       finalFragmentList: doc.getElementById('campus-final-fragment-list'),
       finalAttempts: doc.getElementById('campus-final-attempts'),
+      finalAssessment: doc.getElementById('campus-final-assessment'),
       restartButton: doc.getElementById('campus-restart'),
       gameOverReset: doc.getElementById('campus-gameover-reset'),
       confetti: confetti
@@ -1667,7 +1749,7 @@
         !dom.openingSkip || !dom.reward || !dom.rewardFragment || !dom.rewardTitle || !dom.rewardFeedback ||
         !dom.rewardText || !dom.rewardProgress || !dom.rewardContinue || !dom.gameOver || !dom.gameOverTitle ||
         !dom.gameOverEnding || !dom.gameOverFinalStage || !dom.finalProgress || !dom.finalTime ||
-        !dom.finalAccuracy || !dom.finalFragments || !dom.finalFragmentList || !dom.finalAttempts ||
+        !dom.finalAccuracy || !dom.finalFragments || !dom.finalFragmentList || !dom.finalAttempts || !dom.finalAssessment ||
         !dom.restartButton || !dom.gameOverReset || !dom.confetti ||
         dom.closeButtons.length === 0) {
       if (prompt.parentNode) prompt.parentNode.removeChild(prompt);
@@ -1752,6 +1834,14 @@
       audioError: false,
       audioGestureBound: false,
       audioSfxCounts: { correct: 0, chest: 0, clear: 0 }
+    };
+    var telemetry = ensureGameTelemetry(context);
+    var assessment = {
+      requestId: 0,
+      controller: null,
+      timer: 0,
+      state: 'idle',
+      result: null
     };
 
     function isBlockingOverlay() {
@@ -2169,6 +2259,135 @@
       return Math.max(0, Math.min(100, Math.round((opened / attempts) * 100)));
     }
 
+    function buildFeatureVector() {
+      var progress = treasures.getProgress();
+      var opened = Math.max(0, Math.floor(Number(progress.opened) || 0));
+      var counters = telemetry.getCounters();
+      return {
+        time_spent: Math.round(state.elapsedSeconds * 1000) / 1000,
+        wrong_answers: counters.wrongAnswers,
+        npc_talks: counters.npcTalks,
+        move_distance: Math.round(counters.moveDistance * 100) / 100,
+        chests_opened: opened,
+        restarts: counters.restarts,
+        hints_used: counters.hintsUsed,
+        completed: state.completed ? 1 : 0
+      };
+    }
+
+    function abortAssessmentRequest() {
+      if (assessment.timer) {
+        global.clearTimeout(assessment.timer);
+        assessment.timer = 0;
+      }
+      if (assessment.controller) {
+        var controller = assessment.controller;
+        assessment.controller = null;
+        try { controller.abort(); } catch (ignored) { /* abort is best-effort */ }
+      }
+    }
+
+    function clearAssessmentDisplay() {
+      assessment.requestId += 1;
+      abortAssessmentRequest();
+      assessment.state = 'idle';
+      assessment.result = null;
+      if (dom.finalAssessment) {
+        dom.finalAssessment.hidden = true;
+        dom.finalAssessment.textContent = '';
+        dom.finalAssessment.removeAttribute('data-state');
+      }
+    }
+
+    function showAssessmentFailure(token) {
+      if (token !== assessment.requestId) return;
+      assessment.requestId += 1;
+      abortAssessmentRequest();
+      assessment.state = 'error';
+      assessment.result = null;
+      dom.finalAssessment.hidden = false;
+      dom.finalAssessment.setAttribute('data-state', 'error');
+      dom.finalAssessment.textContent =
+        '本局评估暂不可用：本地推理后端未启动或请求失败。请确认 http://127.0.0.1:8000 可访问；不影响重新开始。';
+    }
+
+    function startAssessment() {
+      clearAssessmentDisplay();
+      var token = assessment.requestId;
+      assessment.state = 'loading';
+      dom.finalAssessment.hidden = false;
+      dom.finalAssessment.setAttribute('data-state', 'loading');
+      dom.finalAssessment.textContent = '正在请求本局评估…';
+      var features = buildFeatureVector();
+      if (typeof global.fetch !== 'function') {
+        showAssessmentFailure(token);
+        return;
+      }
+
+      var controller = null;
+      try {
+        if (typeof global.AbortController === 'function') controller = new global.AbortController();
+      } catch (ignored) { /* timeout fallback still works without AbortController */ }
+      assessment.controller = controller;
+      assessment.timer = global.setTimeout(function () {
+        if (token !== assessment.requestId) return;
+        assessment.timer = 0;
+        showAssessmentFailure(token);
+      }, INFERENCE_TIMEOUT_MS);
+
+      var request;
+      try {
+        var options = {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(features)
+        };
+        if (controller) options.signal = controller.signal;
+        request = global.fetch(INFERENCE_ENDPOINT, options);
+      } catch (error) {
+        showAssessmentFailure(token);
+        return;
+      }
+
+      Promise.resolve(request).then(function (response) {
+        if (token !== assessment.requestId) return null;
+        if (!response || response.ok !== true) throw new Error('inference request failed');
+        return response.json();
+      }).then(function (data) {
+        if (token !== assessment.requestId) return;
+        if (!data || typeof data !== 'object') throw new Error('inference response invalid');
+        if (data.prediction !== 'normal' && data.prediction !== 'stuck') throw new Error('inference prediction invalid');
+        if (typeof data.confidence !== 'number' || !isFinite(data.confidence) || data.confidence < 0 || data.confidence > 1) {
+          throw new Error('inference confidence invalid');
+        }
+        if (typeof data.latency_ms !== 'number' || !isFinite(data.latency_ms) || data.latency_ms < 0) {
+          throw new Error('inference latency invalid');
+        }
+        if (typeof data.model !== 'string' || !data.model.trim()) throw new Error('inference model invalid');
+
+        abortAssessmentRequest();
+        assessment.state = 'success';
+        assessment.result = {
+          prediction: data.prediction,
+          confidence: data.confidence,
+          latencyMs: data.latency_ms,
+          model: data.model.trim()
+        };
+        var latencyText = assessment.result.latencyMs < 1
+          ? assessment.result.latencyMs.toFixed(3)
+          : assessment.result.latencyMs.toFixed(2);
+        dom.finalAssessment.setAttribute('data-state', 'success');
+        dom.finalAssessment.textContent =
+          '本局评估：' + assessment.result.prediction +
+          '，置信度 ' + (assessment.result.confidence * 100).toFixed(1) + '%' +
+          '，推理耗时 ' + latencyText + ' ms' +
+          '，模型 ' + assessment.result.model;
+      }).catch(function (error) {
+        if (token !== assessment.requestId) return;
+        showAssessmentFailure(token);
+      });
+    }
+
     function renderOpeningPage() {
       var opening = puzzleData.story.opening || {};
       var pages = Array.isArray(opening.pages) ? opening.pages : [];
@@ -2342,6 +2561,7 @@
       focusElement(dom.restartButton);
       if (!silent) playSfx('clear');
       saveProgress();
+      startAssessment();
       return true;
     }
 
@@ -2363,6 +2583,8 @@
 
     function restartGame() {
       if (state.disposed) return false;
+      telemetry.noteRestart();
+      clearAssessmentDisplay();
       if (state.modalOpen) closePuzzle();
       state.openingOpen = false;
       state.rewardCardOpen = false;
@@ -2465,6 +2687,7 @@
       state.restoring = false;
       var progress = treasures.getProgress();
       state.attempts = saved ? Math.max(saved.attempts, progress.opened) : 0;
+      telemetry.setWrongAnswers(state.attempts - progress.opened);
       state.elapsedSeconds = saved ? saved.elapsedSeconds : 0;
       state.lastSavedSecond = Math.floor(state.elapsedSeconds);
       state.started = saved ? saved.started : false;
@@ -2541,6 +2764,7 @@
       dom.hintList.appendChild(item);
       state.hintsShown = index + 1;
       updateHintButtons();
+      telemetry.recordHintUsed();
       return true;
     }
 
@@ -2697,6 +2921,7 @@
       }
       if (!correct && normalizePuzzleAnswer(puzzle.answer) === normalized) correct = true;
       if (!correct) {
+        telemetry.recordWrongAnswer();
         setFeedback('wrong', (puzzle.feedback && puzzle.feedback.wrong) || '答案还不对，再想想。');
         focusElement(dom.input);
         try { dom.input.select(); } catch (ignored) { /* select is optional */ }
@@ -2952,6 +3177,15 @@
         finalTime: dom.finalTime.textContent,
         finalAccuracy: dom.finalAccuracy.textContent,
         finalFragments: dom.finalFragments.textContent,
+        features: buildFeatureVector(),
+        assessment: {
+          state: assessment.state,
+          prediction: assessment.result ? assessment.result.prediction : null,
+          confidence: assessment.result ? assessment.result.confidence : null,
+          latencyMs: assessment.result ? assessment.result.latencyMs : null,
+          model: assessment.result ? assessment.result.model : null,
+          text: dom.finalAssessment.hidden ? null : dom.finalAssessment.textContent
+        },
         confettiPieceCount: dom.confetti ? dom.confetti.children.length : 0,
         saveKey: SAVE_STORAGE_KEY,
         audioVolume: state.audioVolume,
@@ -2987,6 +3221,7 @@
         } catch (error) { /* ignore unavailable audio context */ }
       }
       state.audioContext = null;
+      clearAssessmentDisplay();
       state.disposed = true;
       if (state.inputLocked) {
         input.getAxes = state.baseGetAxes;
@@ -3043,10 +3278,12 @@
       if (dom.audioControls.parentNode) dom.audioControls.parentNode.removeChild(dom.audioControls);
       if (dom.audio.parentNode) dom.audio.parentNode.removeChild(dom.audio);
       if (dom.style.parentNode) dom.style.parentNode.removeChild(dom.style);
+      if (context.telemetry === telemetry) context.telemetry = null;
     }
 
     return {
       getState: getState,
+      getFeatures: buildFeatureVector,
       isModalOpen: function () { return state.modalOpen; },
       isBlockingOverlay: isBlockingOverlay,
       refreshPrompt: refreshPrompt,
@@ -3055,6 +3292,7 @@
       restart: restartGame,
       update: function (deltaSeconds) {
         if (state.disposed) return;
+        telemetry.updateMovement(player, state.started && !state.completed);
         if (state.started && !state.completed) {
           var dt = Number(deltaSeconds);
           if (!isFinite(dt) || dt < 0) dt = 0;

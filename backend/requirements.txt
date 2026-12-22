@@ -1,0 +1,6 @@
+# M6-2 本地推理后端依赖（仅在运行 FastAPI 后端时需要）
+# 模型由 M6-1 使用 scikit-learn 1.7.2 训练并导出，后端固定该版本以兼容 pickle。
+fastapi>=0.115,<1.0
+uvicorn>=0.30,<1.0
+numpy>=2.0,<3.0
+scikit-learn==1.7.2
