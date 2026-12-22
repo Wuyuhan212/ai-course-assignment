@@ -9,6 +9,10 @@
  *   - buildings: rotated rectangles (OBB) from width / depth / rotationY
  *   - waters: their polygons; ellipse waters are sampled to a matching polygon
  *   - campus edge: the outer boundary polygon (the "wall" around the campus)
+ *   - static scene colliders (M5-1): optional circles (tree trunks) and OBB
+ *     strips (football goal frames, flower-bed border rings) read from
+ *     scene.userData.staticColliders. Only the solid parts are registered; roads,
+ *     plazas, fields, lawns and low flower cups remain walkable.
  * Player movement is approximated by a circle in the XZ plane. resolveMove()
  * advances in short substeps and pushes the circle out of obstacles, so the
  * player stops at solid faces and slides along them. Roads, plazas, fields and
@@ -44,9 +48,22 @@
     return inside;
   }
 
+  // Reused by every polygon distance query. Collision calls are synchronous and
+  // each caller consumes the result before the next query, so the scratch object
+  // removes per-frame allocations without changing any result. (M5-1 low-risk perf.)
+  var polygonNearestScratch = {
+    d: Infinity, d2: Infinity, x: 0, z: 0, index: -1, ax: 0, az: 0, bx: 0, bz: 0
+  };
+
   /** Nearest point on a closed polygon outline to (x, z). */
   function nearestPolygonPoint(x, z, polygon) {
-    var best = { d: Infinity, d2: Infinity, x: 0, z: 0, index: -1, ax: 0, az: 0, bx: 0, bz: 0 };
+    var best = polygonNearestScratch;
+    best.d = Infinity;
+    best.d2 = Infinity;
+    best.x = 0; best.z = 0;
+    best.index = -1;
+    best.ax = 0; best.az = 0;
+    best.bx = 0; best.bz = 0;
     for (var i = 0; i < polygon.length; i++) {
       var a = polygon[i];
       var b = polygon[(i + 1) % polygon.length];
@@ -142,6 +159,35 @@
     };
   }
 
+  function prepareStaticCircle(collider, index) {
+    if (!collider) return null;
+    var x = Number(collider.x), z = Number(collider.z), radius = Number(collider.radius);
+    if (!isFinite(x) || !isFinite(z) || !(radius > 0)) return null;
+    return {
+      id: collider.id || ('static-circle-' + index),
+      name: collider.name || '',
+      x: x,
+      z: z,
+      radius: radius
+    };
+  }
+
+  function prepareStaticBox(collider, index) {
+    if (!collider) return null;
+    var x = Number(collider.x), z = Number(collider.z);
+    var width = Number(collider.width), depth = Number(collider.depth);
+    if (!isFinite(x) || !isFinite(z) || !(width > 0) || !(depth > 0)) return null;
+    return prepareBuilding({
+      id: collider.id || ('static-box-' + index),
+      name: collider.name || '',
+      x: x,
+      z: z,
+      width: width,
+      depth: depth,
+      rotationY: Number(collider.rotationY) || 0
+    });
+  }
+
   function distanceToBuilding(x, z, building) {
     var dx = x - building.x;
     var dz = z - building.z;
@@ -195,6 +241,25 @@
     return {
       x: x + pushX * building.cos + pushZ * building.sin,
       z: z - pushX * building.sin + pushZ * building.cos
+    };
+  }
+
+  function pushOutOfCircle(x, z, circle, radius) {
+    var dx = x - circle.x;
+    var dz = z - circle.z;
+    var combined = radius + circle.radius;
+    var d2 = dx * dx + dz * dz;
+    var combined2 = combined * combined;
+    if (d2 >= combined2) return null;
+    var distance = Math.sqrt(d2);
+    var penetration = combined - distance + COLLISION_CONFIG.epsilon;
+    if (distance < 1e-9) {
+      // Degenerate overlap: choose a stable +X escape direction.
+      return { x: x + penetration, z: z };
+    }
+    return {
+      x: x + dx / distance * penetration,
+      z: z + dz / distance * penetration
     };
   }
 
@@ -281,6 +346,26 @@
     var waters = data.waters.map(prepareWater);
     var boundary = data.boundary;
 
+    // M5-1: optional simple static colliders authored by src/scene.js. The NPC
+    // collision world is created without a scene, so these strips only affect
+    // the player; NPC waypoint validation remains exactly as before.
+    var staticCircles = [];
+    var staticBoxes = [];
+    var staticSource = scene && scene.userData ? scene.userData.staticColliders : null;
+    if (staticSource) {
+      var rawCircles = Array.isArray(staticSource.circles) ? staticSource.circles : [];
+      var rawBoxes = Array.isArray(staticSource.boxes) ? staticSource.boxes : [];
+      var sc, sb;
+      for (var sci = 0; sci < rawCircles.length; sci++) {
+        sc = prepareStaticCircle(rawCircles[sci], sci);
+        if (sc) staticCircles.push(sc);
+      }
+      for (var sbi = 0; sbi < rawBoxes.length; sbi++) {
+        sb = prepareStaticBox(rawBoxes[sbi], sbi);
+        if (sb) staticBoxes.push(sb);
+      }
+    }
+
     var disposed = false;
     var debugEnabled = false;
     var debugGroup = null;
@@ -298,6 +383,13 @@
       for (var i = 0; i < buildings.length; i++) {
         if (distanceToBuilding(x, z, buildings[i]) < rad - 1e-9) return false;
       }
+      for (i = 0; i < staticBoxes.length; i++) {
+        if (distanceToBuilding(x, z, staticBoxes[i]) < rad - 1e-9) return false;
+      }
+      for (i = 0; i < staticCircles.length; i++) {
+        var circle = staticCircles[i];
+        if (Math.hypot(x - circle.x, z - circle.z) < rad + circle.radius - 1e-9) return false;
+      }
       for (var j = 0; j < waters.length; j++) {
         var water = waters[j];
         if (pointInPolygon(x, z, water.polygon)) return false;
@@ -312,6 +404,14 @@
         var i, push;
         for (i = 0; i < buildings.length; i++) {
           push = pushOutOfBuilding(x, z, buildings[i], rad);
+          if (push) { x = push.x; z = push.z; moved = true; }
+        }
+        for (i = 0; i < staticBoxes.length; i++) {
+          push = pushOutOfBuilding(x, z, staticBoxes[i], rad);
+          if (push) { x = push.x; z = push.z; moved = true; }
+        }
+        for (i = 0; i < staticCircles.length; i++) {
+          push = pushOutOfCircle(x, z, staticCircles[i], rad);
           if (push) { x = push.x; z = push.z; moved = true; }
         }
         for (i = 0; i < waters.length; i++) {
@@ -466,6 +566,10 @@
       buildings: buildings,
       waters: waters,
       boundary: boundary,
+      staticColliders: Object.freeze({
+        circles: Object.freeze(staticCircles),
+        boxes: Object.freeze(staticBoxes)
+      }),
       isFree: isFree,
       resolveMove: resolveMove,
       setDebug: setDebug,

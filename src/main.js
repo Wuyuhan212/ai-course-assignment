@@ -160,6 +160,15 @@
       resize();
     }
 
+    // M5-1 low-risk perf: hidden tabs skip simulation/rendering entirely. Reset the
+    // frame clock when visibility changes so returning to the tab never produces a
+    // catch-up jump (the per-frame delta clamp remains as a second safety net).
+    function onDocumentVisibilityChange() {
+      if (global.document && global.document.hidden) {
+        lastTimestamp = 0;
+      }
+    }
+
     function initRecord(record) {
       if (record.initialized) return;
       callModuleHook(record, 'init', [context]);
@@ -216,6 +225,14 @@
     function frame(timestamp) {
       if (!running || disposed) return;
       rafId = 0;
+
+      if (global.document && global.document.hidden) {
+        lastTimestamp = 0;
+        if (running && !disposed) {
+          rafId = global.requestAnimationFrame(frame);
+        }
+        return;
+      }
 
       var now = typeof timestamp === 'number' ? timestamp : global.performance.now();
       var delta = lastTimestamp > 0 ? (now - lastTimestamp) / 1000 : 0;
@@ -281,6 +298,9 @@
       if (global.visualViewport) {
         global.visualViewport.removeEventListener('resize', onWindowResize);
       }
+      if (global.document) {
+        global.document.removeEventListener('visibilitychange', onDocumentVisibilityChange);
+      }
 
       var records = modules.slice();
       for (var i = records.length - 1; i >= 0; i--) {
@@ -330,6 +350,9 @@
     global.addEventListener('resize', onWindowResize, { passive: true });
     if (global.visualViewport) {
       global.visualViewport.addEventListener('resize', onWindowResize);
+    }
+    if (global.document) {
+      global.document.addEventListener('visibilitychange', onDocumentVisibilityChange);
     }
     resize();
 
