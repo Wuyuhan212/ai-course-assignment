@@ -171,3 +171,4 @@ python -m http.server 8080
 - 本地静态服务（Chrome 141 headless + CDP）：桌面 1440×900 与 390×844 各完成 2 次完整通关（开场 → 5 个谜题/宝箱 → 结局 → Game Over → 重新开始），功能回归 **50/50 PASS**；控制台错误 0、未捕获异常 0、失败请求 0；仅同源请求，无外部 CDN、无 `refs/` 请求；刷新时 2 次 `assets/bgm.mp3` 被导航取消（`ERR_ABORTED`，已知问题 3）。
 - 页面顶部与底部提示条中的旧里程碑占位文案均已移除（底部前缀改为「操作提示」），`document.title` 与主标题均为「校园寻宝：星图谜踪」。
 - 更完整的测试过程、数据与性能记录见 [docs/M5-1-test-report.md](docs/M5-1-test-report.md)。
+<!-- trigger pages deploy -->
