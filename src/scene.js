@@ -2061,6 +2061,695 @@
     return geometry;
   }
 
+  // ---- M4-5: procedural low-poly campus greenery (trees, shrubs, flower beds, lawn patches) ----
+  // Everything here is decoration only: no geometry or data from this block is passed
+  // to src/collision.js, and the placement search keeps a generous margin around every
+  // existing building, entrance, road, water body, field, plaza, NPC loop, chest, the
+  // player spawn and the initial third-person camera corridor. The same deterministic
+  // seed always produces the same planting layout; no external model/texture is used.
+  var VEGETATION_CONFIG = Object.freeze({
+    seed: 'm4-5-campus-green-scenery-v3',
+    broadleafCount: 84,
+    coniferCount: 36,
+    shrubCount: 180,
+    lawnCount: 20,
+    flowerBedCount: 9,
+    maxAttempts: 120000,
+    canopyGap: 0.25,
+    plantGap: 0.18,
+    // The land plane is flat at y=0. Flat lawn decals use polygonOffset instead
+    // of a vertical gap, so every planted bottom sits exactly on that plane.
+    groundY: 0,
+    // Low four-sided flower-bed curb (0.15 high) plus a slightly wider 0.03 cap,
+    // for a total border top at 0.18. The soil floor at 0.10 stays below that
+    // top while the existing leaf cups and blossoms keep their layout/shapes.
+    flowerBedBorderHeight: 0.15,
+    flowerBedBorderWidth: 0.10,
+    flowerBedCopingHeight: 0.03,
+    flowerBedCopingWidth: 0.14,
+    flowerBedSoilHeight: 0.10,
+    // Low flower-bed leaf cups and low flowering shrub cups. The leaf bases are
+    // 0.08-0.18 tall; flower-bed cups are lifted by flowerBedSoilHeight so they
+    // sit on the raised soil floor while keeping their layout and shapes.
+    leafMinHeight: 0.08,
+    leafMaxHeight: 0.16,
+    shrubMinHeight: 0.10,
+    shrubMaxHeight: 0.17,
+    shrubMinRadius: 0.25,
+    shrubMaxRadius: 0.55,
+    // Mirrors PLAYER_CONFIG.spawn and the initial CAMERA_CONFIG pose in src/player.js.
+    // These values are used only to keep the resting view clear of tall plants.
+    spawnX: -22,
+    spawnZ: 0,
+    cameraYaw: -0.35,
+    cameraPitch: 0.58,
+    cameraDistance: 24
+  });
+
+  // Extra clearances beyond the plant's own footprint radius. They are conservative
+  // on purpose: clearance is preferable to accidental visual intersection.
+  var VEGETATION_CLEARANCE = Object.freeze({
+    tree: Object.freeze({ building: 0.7, entrance: 4.5, road: 0.9, water: 0.9, field: 0.65, plaza: 0.85, boundary: 1.5, chest: 6.0, npc: 2.6, spawn: 9.0, camera: 6.0, view: 3.2 }),
+    shrub: Object.freeze({ building: 0.6, entrance: 3.5, road: 0.7, water: 0.8, field: 0.6, plaza: 0.7, boundary: 1.2, chest: 5.5, npc: 2.2, spawn: 8.0, camera: 5.0, view: 2.6 }),
+    flowerBed: Object.freeze({ building: 0.9, entrance: 4.0, road: 0.8, water: 1.0, field: 0.8, plaza: 1.0, boundary: 1.4, chest: 5.8, npc: 2.4, spawn: 8.5, camera: 5.0, view: 2.8 }),
+    lawn: Object.freeze({ building: 0.9, entrance: 3.2, road: 0.8, water: 0.9, field: 0.8, plaza: 1.0, boundary: 1.4, chest: 5.0, npc: 2.0, spawn: 8.0, camera: 4.5, view: 2.5 })
+  });
+
+  var VEGETATION_PALETTE = Object.freeze({
+    broadleaf: [0x2f6d42, 0x367a48, 0x3f8650, 0x498f55, 0x2d6846, 0x4c955c],
+    conifer: [0x215640, 0x27614a, 0x2d6b50, 0x1f503c],
+    shrub: [0x3a6847, 0x426f4d, 0x4a7752, 0x356043, 0x507e56],
+    lawn: [0x3c7748, 0x437f4c, 0x4b8650, 0x538c56, 0x477b47],
+    bedLeaves: [0x3c684a, 0x446f50, 0x4b7754, 0x365f44, 0x527d57],
+    // Low-saturation pastel blossoms: pink, white, pale yellow, soft orange,
+    // light lavender, muted red and a pale rose accent.
+    flowers: [0xe3a7b3, 0xf0ece2, 0xe7d08d, 0xe4b07e, 0xc3aedb, 0xd98f8c, 0xdcaaa0],
+    bedRim: [0x8a7e6c, 0x998b76, 0x817968],
+    bedCoping: [0xa69a85, 0xb0a48e, 0x998d79],
+    bedSoil: [0x5c5344, 0x665b4a, 0x544b3d]
+  });
+
+  function vegetationPickDistinctColors(rng, palette, count) {
+    var pool = palette.slice();
+    var picked = [];
+    while (picked.length < count && pool.length) {
+      var index = Math.floor(rng() * pool.length);
+      picked.push(pool.splice(index, 1)[0]);
+    }
+    return picked;
+  }
+
+  function vegetationPointInPolygon(x, z, polygon) {
+    var inside = false;
+    for (var i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+      var xi = polygon[i][0], zi = polygon[i][1];
+      var xj = polygon[j][0], zj = polygon[j][1];
+      if (((zi > z) !== (zj > z)) && (x < (xj - xi) * (z - zi) / (zj - zi) + xi)) inside = !inside;
+    }
+    return inside;
+  }
+
+  function vegetationPointSegmentDistance(px, pz, ax, az, bx, bz) {
+    var dx = bx - ax;
+    var dz = bz - az;
+    var len2 = dx * dx + dz * dz;
+    var t = len2 > 0 ? ((px - ax) * dx + (pz - az) * dz) / len2 : 0;
+    t = Math.max(0, Math.min(1, t));
+    var qx = ax + t * dx;
+    var qz = az + t * dz;
+    return Math.hypot(px - qx, pz - qz);
+  }
+
+  function vegetationPolylineDistance(x, z, points, closed) {
+    if (!points || points.length < 2) return Infinity;
+    var best = Infinity;
+    var edgeCount = closed ? points.length : points.length - 1;
+    for (var i = 0; i < edgeCount; i++) {
+      var a = points[i];
+      var b = points[(i + 1) % points.length];
+      var d = vegetationPointSegmentDistance(x, z, a[0], a[1], b[0], b[1]);
+      if (d < best) best = d;
+    }
+    return best;
+  }
+
+  function vegetationDistanceToBuilding(x, z, building) {
+    var dx = x - building.x;
+    var dz = z - building.z;
+    var lx = dx * building.cos - dz * building.sin;
+    var lz = dx * building.sin + dz * building.cos;
+    var qx = Math.max(-building.hw, Math.min(building.hw, lx));
+    var qz = Math.max(-building.hd, Math.min(building.hd, lz));
+    return Math.hypot(lx - qx, lz - qz);
+  }
+
+  function buildVegetationContext(data) {
+    var buildings = data.buildings.map(function (b) {
+      var rotation = b.rotationY || 0;
+      return {
+        x: b.x,
+        z: b.z,
+        hw: b.width / 2,
+        hd: b.depth / 2,
+        cos: Math.cos(rotation),
+        sin: Math.sin(rotation)
+      };
+    });
+
+    // Primary-facade centre of each building, matching BUILDING_PRIMARY_FACES. This
+    // is the entrance-facing protected spot; the player can still reach every door.
+    var doors = data.buildings.map(function (b) {
+      var face = BUILDING_PRIMARY_FACES[b.id] || '+z';
+      var hw = b.width / 2;
+      var hd = b.depth / 2;
+      var lx = 0;
+      var lz = 0;
+      if (face === '+x') lx = hw;
+      else if (face === '-x') lx = -hw;
+      else if (face === '+z') lz = hd;
+      else lz = -hd;
+      var rotation = b.rotationY || 0;
+      var cos = Math.cos(rotation);
+      var sin = Math.sin(rotation);
+      return {
+        id: b.id,
+        x: b.x + lx * cos + lz * sin,
+        z: b.z - lx * sin + lz * cos
+      };
+    });
+
+    var roads = data.roads.map(function (road) {
+      return { width: road.width, points: road.points };
+    });
+    var waters = data.waters.map(function (water) {
+      return waterFootprintPoints(water);
+    });
+    var fields = data.fields.map(function (field) {
+      if (field.shape === 'ellipse') {
+        return ellipsePoints(field.x, field.z, field.rx, field.rz, field.rotationY || 0, 40);
+      }
+      return rectPoints(field.x, field.z, field.width, field.depth, field.rotationY || 0);
+    });
+    var plazas = data.plazas.map(function (plaza) {
+      if (plaza.shape === 'circle') {
+        return ellipsePoints(plaza.x, plaza.z, plaza.radius, plaza.radius, 0, 36);
+      }
+      return rectPoints(plaza.x, plaza.z, plaza.width, plaza.depth, plaza.rotationY || 0);
+    });
+    var npcPaths = (data.npcPaths || []).map(function (npc) {
+      return (npc.waypoints || []).map(function (waypoint) {
+        return [waypoint.x, waypoint.z];
+      });
+    });
+
+    var spawn = { x: VEGETATION_CONFIG.spawnX, z: VEGETATION_CONFIG.spawnZ };
+    var horizontal = Math.cos(VEGETATION_CONFIG.cameraPitch) * VEGETATION_CONFIG.cameraDistance;
+    var initialCamera = {
+      x: spawn.x + Math.sin(VEGETATION_CONFIG.cameraYaw) * horizontal,
+      z: spawn.z + Math.cos(VEGETATION_CONFIG.cameraYaw) * horizontal
+    };
+
+    return {
+      boundary: data.boundary,
+      buildings: buildings,
+      doors: doors,
+      roads: roads,
+      waters: waters,
+      fields: fields,
+      plazas: plazas,
+      chests: data.chests,
+      npcPaths: npcPaths,
+      spawn: spawn,
+      camera: initialCamera
+    };
+  }
+
+  function vegetationSpotIsOpen(x, z, radius, kind, context) {
+    var margin = VEGETATION_CLEARANCE[kind];
+    var i, polygon;
+
+    if (!vegetationPointInPolygon(x, z, context.boundary)) return false;
+    if (vegetationPolylineDistance(x, z, context.boundary, true) < radius + margin.boundary) return false;
+
+    for (i = 0; i < context.buildings.length; i++) {
+      if (vegetationDistanceToBuilding(x, z, context.buildings[i]) < radius + margin.building) return false;
+    }
+    for (i = 0; i < context.doors.length; i++) {
+      if (Math.hypot(x - context.doors[i].x, z - context.doors[i].z) < radius + margin.entrance) return false;
+    }
+    for (i = 0; i < context.roads.length; i++) {
+      if (vegetationPolylineDistance(x, z, context.roads[i].points, false) - context.roads[i].width / 2 < radius + margin.road) return false;
+    }
+    for (i = 0; i < context.waters.length; i++) {
+      polygon = context.waters[i];
+      // The shore fence is inset inside each water footprint, so keeping the whole
+      // plant footprint outside the water outline (plus this extra margin) also
+      // guarantees a clear distance to every fence post/rail.
+      if (vegetationPointInPolygon(x, z, polygon) || vegetationPolylineDistance(x, z, polygon, true) < radius + margin.water) return false;
+    }
+    for (i = 0; i < context.fields.length; i++) {
+      polygon = context.fields[i];
+      if (vegetationPointInPolygon(x, z, polygon) || vegetationPolylineDistance(x, z, polygon, true) < radius + margin.field) return false;
+    }
+    for (i = 0; i < context.plazas.length; i++) {
+      polygon = context.plazas[i];
+      if (vegetationPointInPolygon(x, z, polygon) || vegetationPolylineDistance(x, z, polygon, true) < radius + margin.plaza) return false;
+    }
+    for (i = 0; i < context.chests.length; i++) {
+      if (Math.hypot(x - context.chests[i].x, z - context.chests[i].z) < radius + margin.chest) return false;
+    }
+    for (i = 0; i < context.npcPaths.length; i++) {
+      if (vegetationPolylineDistance(x, z, context.npcPaths[i], true) < radius + margin.npc) return false;
+    }
+    if (Math.hypot(x - context.spawn.x, z - context.spawn.z) < radius + margin.spawn) return false;
+    if (Math.hypot(x - context.camera.x, z - context.camera.z) < radius + margin.camera) return false;
+    if (vegetationPointSegmentDistance(x, z, context.spawn.x, context.spawn.z, context.camera.x, context.camera.z) < radius + margin.view) return false;
+    return true;
+  }
+
+  function vegetationMatrix(THREE, x, y, z, sx, sy, sz, yaw) {
+    var position = new THREE.Vector3(x, y, z);
+    var quaternion = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), yaw || 0);
+    var scale = new THREE.Vector3(sx, sy, sz);
+    return new THREE.Matrix4().compose(position, quaternion, scale);
+  }
+
+  function addVegetationInstances(THREE, group, name, geometry, material, entries, castShadow) {
+    if (!entries.length) return null;
+    var mesh = new THREE.InstancedMesh(geometry, material, entries.length);
+    mesh.name = name;
+    mesh.frustumCulled = false;
+    mesh.castShadow = !!castShadow;
+    mesh.receiveShadow = true;
+    if (mesh.instanceMatrix && mesh.instanceMatrix.setUsage) {
+      mesh.instanceMatrix.setUsage(THREE.StaticDrawUsage);
+    }
+    for (var i = 0; i < entries.length; i++) {
+      mesh.setMatrixAt(i, entries[i].matrix);
+      if (entries[i].color) mesh.setColorAt(i, entries[i].color);
+    }
+    mesh.instanceMatrix.needsUpdate = true;
+    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    mesh.userData = { decorative: true, collision: false };
+    group.add(mesh);
+    return mesh;
+  }
+
+  function buildVegetationGroup(THREE, data) {
+    var rng = makeRngFromText(VEGETATION_CONFIG.seed);
+    var context = buildVegetationContext(data);
+    var bounds = data.bounds;
+    var group = new THREE.Group();
+    group.name = 'CampusGreenery';
+
+    function samplePoint() {
+      return {
+        x: bounds.minX + 2 + rng() * (bounds.maxX - bounds.minX - 4),
+        z: bounds.minZ + 2 + rng() * (bounds.maxZ - bounds.minZ - 4)
+      };
+    }
+
+    function overlapsRadius(x, z, radius, list, gap) {
+      for (var i = 0; i < list.length; i++) {
+        var dx = x - list[i].x;
+        var dz = z - list[i].z;
+        var minimum = radius + list[i].radius + gap;
+        if (dx * dx + dz * dz < minimum * minimum) return true;
+      }
+      return false;
+    }
+
+    var trees = [];
+    var plan = [
+      { species: 'broadleaf', count: VEGETATION_CONFIG.broadleafCount },
+      { species: 'conifer', count: VEGETATION_CONFIG.coniferCount }
+    ];
+    var planIndex, planItem, attempts, added, p, palette, ci, ci2, ci3, treeSize, treeRadius;
+    for (planIndex = 0; planIndex < plan.length; planIndex++) {
+      planItem = plan[planIndex];
+      palette = planItem.species === 'conifer' ? VEGETATION_PALETTE.conifer : VEGETATION_PALETTE.broadleaf;
+      attempts = 0;
+      added = 0;
+      while (added < planItem.count && attempts < VEGETATION_CONFIG.maxAttempts) {
+        attempts++;
+        p = samplePoint();
+        treeSize = planItem.species === 'conifer' ? 0.90 + rng() * 0.28 : 0.90 + rng() * 0.32;
+        // Exact horizontal canopy radius of this species/size. The upper broadleaf
+        // dome and every conifer tier stay inside this radius.
+        treeRadius = (planItem.species === 'conifer' ? 1.55 : 1.85) * treeSize + 0.02;
+        if (!vegetationSpotIsOpen(p.x, p.z, treeRadius, 'tree', context)) continue;
+        if (overlapsRadius(p.x, p.z, treeRadius, trees, VEGETATION_CONFIG.canopyGap)) continue;
+        ci = Math.floor(rng() * palette.length);
+        ci2 = Math.floor(rng() * palette.length);
+        ci3 = Math.floor(rng() * palette.length);
+        trees.push({
+          x: p.x,
+          z: p.z,
+          species: planItem.species,
+          size: treeSize,
+          radius: treeRadius,
+          yaw: rng() * Math.PI * 2,
+          colors: [palette[ci], palette[ci2], palette[ci3]]
+        });
+        added++;
+      }
+    }
+
+    var shrubs = [];
+    attempts = 0;
+    var sx, sz, sy, shrubRadius, shrubColor, shrubFlowerColors;
+    while (shrubs.length < VEGETATION_CONFIG.shrubCount && attempts < VEGETATION_CONFIG.maxAttempts) {
+      attempts++;
+      p = samplePoint();
+      // Low, small leafy cups instead of waist-high green boulders. Width stays
+      // in the 0.5-1.1 band and the leaf base top stays at/below 0.17.
+      sx = VEGETATION_CONFIG.shrubMinRadius + rng() * (VEGETATION_CONFIG.shrubMaxRadius - VEGETATION_CONFIG.shrubMinRadius);
+      sz = VEGETATION_CONFIG.shrubMinRadius + rng() * (VEGETATION_CONFIG.shrubMaxRadius - VEGETATION_CONFIG.shrubMinRadius);
+      sy = VEGETATION_CONFIG.shrubMinHeight + rng() * (VEGETATION_CONFIG.shrubMaxHeight - VEGETATION_CONFIG.shrubMinHeight);
+      shrubRadius = Math.max(sx, sz);
+      shrubColor = VEGETATION_PALETTE.shrub[Math.floor(rng() * VEGETATION_PALETTE.shrub.length)];
+      if (!vegetationSpotIsOpen(p.x, p.z, shrubRadius, 'shrub', context)) continue;
+      if (overlapsRadius(p.x, p.z, shrubRadius, shrubs, VEGETATION_CONFIG.plantGap)) continue;
+      // Keep every shrub wholly outside the neighbouring tree's entire canopy.
+      if (overlapsRadius(p.x, p.z, shrubRadius, trees, VEGETATION_CONFIG.canopyGap)) continue;
+      shrubFlowerColors = vegetationPickDistinctColors(rng, VEGETATION_PALETTE.flowers, rng() < 0.4 ? 3 : 2);
+      shrubs.push({
+        x: p.x,
+        z: p.z,
+        sx: sx,
+        sy: sy,
+        sz: sz,
+        radius: shrubRadius,
+        yaw: rng() * Math.PI * 2,
+        color: shrubColor,
+        flowerColors: shrubFlowerColors
+      });
+    }
+
+    var beds = [];
+    attempts = 0;
+    var length, width, bedRadius, bedFlowerColors, rimColor, rimIndex, copingColor, soilColor, bedOverlap, bi;
+    while (beds.length < VEGETATION_CONFIG.flowerBedCount && attempts < VEGETATION_CONFIG.maxAttempts) {
+      attempts++;
+      p = samplePoint();
+      length = 2.8 + rng() * 1.8;
+      width = 1.15 + rng() * 0.65;
+      bedRadius = Math.hypot(length / 2, width / 2) + 0.15;
+      if (!vegetationSpotIsOpen(p.x, p.z, bedRadius, 'flowerBed', context)) continue;
+      bedOverlap = false;
+      for (bi = 0; bi < beds.length; bi++) {
+        if (Math.hypot(p.x - beds[bi].x, p.z - beds[bi].z) < bedRadius + beds[bi].radius + 1.2) {
+          bedOverlap = true;
+          break;
+        }
+      }
+      if (bedOverlap) continue;
+      if (overlapsRadius(p.x, p.z, bedRadius, trees, VEGETATION_CONFIG.canopyGap)) continue;
+      if (overlapsRadius(p.x, p.z, bedRadius, shrubs, VEGETATION_CONFIG.plantGap)) continue;
+      bedFlowerColors = vegetationPickDistinctColors(rng, VEGETATION_PALETTE.flowers, 3);
+      // Same single RNG draw as before; coping/soil reuse this index so the
+      // existing bed, shrub, leaf-cluster and blossom layout does not shift.
+      rimIndex = Math.floor(rng() * VEGETATION_PALETTE.bedRim.length);
+      rimColor = VEGETATION_PALETTE.bedRim[rimIndex];
+      copingColor = VEGETATION_PALETTE.bedCoping[rimIndex % VEGETATION_PALETTE.bedCoping.length];
+      soilColor = VEGETATION_PALETTE.bedSoil[rimIndex % VEGETATION_PALETTE.bedSoil.length];
+      beds.push({
+        x: p.x,
+        z: p.z,
+        length: length,
+        width: width,
+        radius: bedRadius,
+        yaw: (rng() < 0.5 ? 0 : Math.PI / 2) + (rng() - 0.5) * 0.24,
+        rimColor: rimColor,
+        copingColor: copingColor,
+        soilColor: soilColor,
+        flowerColors: bedFlowerColors
+      });
+    }
+
+    var lawns = [];
+    attempts = 0;
+    var rx, rz, lawnRadius, lawnOverlap, lawnColor;
+    while (lawns.length < VEGETATION_CONFIG.lawnCount && attempts < VEGETATION_CONFIG.maxAttempts) {
+      attempts++;
+      p = samplePoint();
+      rx = 2.0 + rng() * 2.0;
+      rz = 1.45 + rng() * 1.65;
+      lawnRadius = Math.max(rx, rz);
+      lawnColor = VEGETATION_PALETTE.lawn[Math.floor(rng() * VEGETATION_PALETTE.lawn.length)];
+      if (!vegetationSpotIsOpen(p.x, p.z, lawnRadius, 'lawn', context)) continue;
+      lawnOverlap = false;
+      for (bi = 0; bi < lawns.length; bi++) {
+        if (Math.hypot(p.x - lawns[bi].x, p.z - lawns[bi].z) < lawnRadius + lawns[bi].radius + 0.8) {
+          lawnOverlap = true;
+          break;
+        }
+      }
+      if (lawnOverlap) continue;
+      // Flat lawn colour patches stay in truly open grass: no canopy, shrub,
+      // border, trunk or other patch shares their footprint.
+      if (overlapsRadius(p.x, p.z, lawnRadius, trees, VEGETATION_CONFIG.plantGap)) continue;
+      if (overlapsRadius(p.x, p.z, lawnRadius, shrubs, VEGETATION_CONFIG.plantGap)) continue;
+      if (overlapsRadius(p.x, p.z, lawnRadius, beds, VEGETATION_CONFIG.plantGap)) continue;
+      lawns.push({
+        x: p.x,
+        z: p.z,
+        rx: rx,
+        rz: rz,
+        radius: lawnRadius,
+        yaw: rng() * Math.PI * 2,
+        color: lawnColor
+      });
+    }
+
+    var unitBoxGeometry = new THREE.BoxGeometry(1, 1, 1);
+    var trunkGeometry = new THREE.CylinderGeometry(0.16, 0.24, 1, 6, 1, false);
+    var canopyGeometry = new THREE.IcosahedronGeometry(1, 0);
+    var coniferGeometry = new THREE.ConeGeometry(1, 1, 7, 1, false);
+    // Flat-bottomed upper hemisphere: the exact y=0 base lets shrubs touch the
+    // land plane and lets flower-bed leaf cups sit exactly on the raised soil.
+    var leafGeometry = new THREE.SphereGeometry(1, 8, 3, 0, Math.PI * 2, 0, Math.PI / 2);
+    var lawnGeometry = new THREE.CircleGeometry(1, 9);
+    lawnGeometry.rotateX(-Math.PI / 2);
+    var flowerGeometry = new THREE.IcosahedronGeometry(0.055, 0);
+
+    var foliageMaterial = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.94,
+      metalness: 0,
+      flatShading: true
+    });
+    foliageMaterial.name = 'vegetation:foliage';
+    var trunkMaterial = new THREE.MeshStandardMaterial({
+      color: 0x6a5138,
+      roughness: 0.98,
+      metalness: 0,
+      flatShading: true
+    });
+    trunkMaterial.name = 'vegetation:trunk';
+    var bedBorderMaterial = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.95,
+      metalness: 0,
+      flatShading: true
+    });
+    bedBorderMaterial.name = 'vegetation:flower-bed-border';
+    var bedSoilMaterial = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.99,
+      metalness: 0,
+      flatShading: true
+    });
+    bedSoilMaterial.name = 'vegetation:flower-bed-soil';
+    var lawnMaterial = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.95,
+      metalness: 0,
+      flatShading: true,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -8
+    });
+    lawnMaterial.name = 'vegetation:lawn';
+
+    var groundY = VEGETATION_CONFIG.groundY;
+    var wallH = VEGETATION_CONFIG.flowerBedBorderHeight;
+    var wallW = VEGETATION_CONFIG.flowerBedBorderWidth;
+    var capH = VEGETATION_CONFIG.flowerBedCopingHeight;
+    var capW = VEGETATION_CONFIG.flowerBedCopingWidth;
+    var soilTopY = VEGETATION_CONFIG.flowerBedSoilHeight;
+    var trunkItems = [];
+    var broadleafItems = [];
+    var coniferItems = [];
+    var shrubItems = [];
+    var lawnItems = [];
+    var borderItems = [];
+    var soilItems = [];
+    var leafClusterItems = [];
+    var flowerItems = [];
+    var flowerBudItems = [];
+    var s, trunkH, ox, oz;
+
+    // Scatter a tiny mixed-colour blossom mini-cluster over one low leaf cup.
+    // The colors array is always distinct, and blossoms start at alternating
+    // positions, so even a two-flower cluster is not monochrome.
+    function addMiniFlowerCluster(cx, cz, baseY, radiusX, radiusZ, leafHeight, yaw, flowerCount, colors) {
+      var cosYaw = Math.cos(yaw);
+      var sinYaw = Math.sin(yaw);
+      for (var fi = 0; fi < flowerCount; fi++) {
+        var radial = 0.14 + rng() * 0.38;
+        var angle = rng() * Math.PI * 2;
+        var localX = radiusX * radial * Math.cos(angle);
+        var localZ = radiusZ * radial * Math.sin(angle);
+        var flowerX = cx + localX * cosYaw + localZ * sinYaw;
+        var flowerZ = cz - localX * sinYaw + localZ * cosYaw;
+        var surfaceY = baseY + leafHeight * Math.sqrt(Math.max(0, 1 - radial * radial));
+        var flowerColor = colors[fi % colors.length];
+
+        if (rng() < 0.72) {
+          var blossomScale = 0.62 + rng() * 0.62;
+          flowerItems.push({
+            matrix: vegetationMatrix(THREE, flowerX, surfaceY + 0.055 * blossomScale * 0.35, flowerZ, blossomScale, blossomScale * 0.9, blossomScale, rng() * Math.PI * 2),
+            color: new THREE.Color(flowerColor)
+          });
+        } else {
+          var budScale = 0.75 + rng() * 0.35;
+          var budHeight = 0.065 + rng() * 0.035;
+          var budRadius = (0.036 + rng() * 0.018) * budScale;
+          flowerBudItems.push({
+            matrix: vegetationMatrix(THREE, flowerX, surfaceY + budHeight / 2 - 0.008, flowerZ, budRadius, budHeight, budRadius, rng() * Math.PI * 2),
+            color: new THREE.Color(flowerColor)
+          });
+        }
+      }
+    }
+
+    trees.forEach(function (tree) {
+      s = tree.size;
+      if (tree.species === 'conifer') {
+        trunkH = 2.1 * s;
+        trunkItems.push({ matrix: vegetationMatrix(THREE, tree.x, trunkH / 2, tree.z, 0.85 * s, trunkH, 0.85 * s, tree.yaw) });
+        coniferItems.push({ matrix: vegetationMatrix(THREE, tree.x, trunkH + 0.9 * s, tree.z, 1.55 * s, 2.0 * s, 1.55 * s, tree.yaw), color: new THREE.Color(tree.colors[0]) });
+        coniferItems.push({ matrix: vegetationMatrix(THREE, tree.x, trunkH + 1.7 * s, tree.z, 1.15 * s, 1.8 * s, 1.15 * s, tree.yaw + 0.4), color: new THREE.Color(tree.colors[1]) });
+        coniferItems.push({ matrix: vegetationMatrix(THREE, tree.x, trunkH + 2.4 * s, tree.z, 0.75 * s, 1.6 * s, 0.75 * s, tree.yaw + 0.8), color: new THREE.Color(tree.colors[2]) });
+      } else {
+        trunkH = 2.7 * s;
+        trunkItems.push({ matrix: vegetationMatrix(THREE, tree.x, trunkH / 2, tree.z, s, trunkH, s, tree.yaw) });
+        broadleafItems.push({ matrix: vegetationMatrix(THREE, tree.x, trunkH + 0.8 * s, tree.z, 1.85 * s, 1.25 * s, 1.85 * s, tree.yaw), color: new THREE.Color(tree.colors[0]) });
+        ox = Math.sin(tree.yaw) * 0.32 * s;
+        oz = Math.cos(tree.yaw) * 0.32 * s;
+        broadleafItems.push({ matrix: vegetationMatrix(THREE, tree.x + ox, trunkH + 1.45 * s, tree.z + oz, 1.2 * s, 0.95 * s, 1.2 * s, tree.yaw + 0.6), color: new THREE.Color(tree.colors[1]) });
+      }
+    });
+
+    shrubs.forEach(function (shrub) {
+      // The old large pure-green domes are now low, multi-colour flowering
+      // ground shrub cups (width 0.5-1.1, leaf top <= 0.17).
+      shrubItems.push({
+        matrix: vegetationMatrix(THREE, shrub.x, groundY, shrub.z, shrub.sx, shrub.sy, shrub.sz, shrub.yaw),
+        color: new THREE.Color(shrub.color)
+      });
+      addMiniFlowerCluster(shrub.x, shrub.z, groundY, shrub.sx, shrub.sz, shrub.sy, shrub.yaw, 2 + Math.floor(rng() * 3), shrub.flowerColors);
+    });
+
+    lawns.forEach(function (lawn) {
+      // y=groundY: the patch is exactly grounded. polygonOffset supplies the
+      // tiny depth preference over CampusLand instead of a floating vertical gap.
+      lawnItems.push({
+        matrix: vegetationMatrix(THREE, lawn.x, groundY, lawn.z, lawn.rx, 1, lawn.rz, lawn.yaw),
+        color: new THREE.Color(lawn.color)
+      });
+    });
+
+    beds.forEach(function (bed) {
+      var bedCos = Math.cos(bed.yaw);
+      var bedSin = Math.sin(bed.yaw);
+      var innerHalfX = bed.length / 2 - wallW - 0.025;
+      var innerHalfZ = bed.width / 2 - wallW - 0.025;
+
+      function bedLocalX(lx, lz) { return bed.x + lx * bedCos + lz * bedSin; }
+      function bedLocalZ(lx, lz) { return bed.z - lx * bedSin + lz * bedCos; }
+
+      function addBorderSegment(localX, localZ, sx, sy, sz, y, color) {
+        borderItems.push({
+          matrix: vegetationMatrix(THREE, bedLocalX(localX, localZ), y, bedLocalZ(localX, localZ), sx, sy, sz, bed.yaw),
+          color: new THREE.Color(color)
+        });
+      }
+
+      // Four low stone walls (0.15 high) with the long sides owning the corners
+      // and the short sides fitting exactly between them. The 0.03-high coping
+      // overhangs by 0.02 on each side and uses the same non-overlapping corner
+      // logic, forming a continuous raised bed rim with no gaps or coplanar tops.
+      addBorderSegment(0, bed.width / 2 - wallW / 2, bed.length, wallH, wallW, groundY + wallH / 2, bed.rimColor);
+      addBorderSegment(0, -bed.width / 2 + wallW / 2, bed.length, wallH, wallW, groundY + wallH / 2, bed.rimColor);
+      addBorderSegment(bed.length / 2 - wallW / 2, 0, wallW, wallH, bed.width - wallW * 2, groundY + wallH / 2, bed.rimColor);
+      addBorderSegment(-bed.length / 2 + wallW / 2, 0, wallW, wallH, bed.width - wallW * 2, groundY + wallH / 2, bed.rimColor);
+
+      var capOverhang = (capW - wallW) / 2;
+      var outerLength = bed.length + capOverhang * 2;
+      var outerWidth = bed.width + capOverhang * 2;
+      var capY = groundY + wallH + capH / 2;
+      addBorderSegment(0, outerWidth / 2 - capW / 2, outerLength, capH, capW, capY, bed.copingColor);
+      addBorderSegment(0, -outerWidth / 2 + capW / 2, outerLength, capH, capW, capY, bed.copingColor);
+      addBorderSegment(outerLength / 2 - capW / 2, 0, capW, capH, outerWidth - capW * 2, capY, bed.copingColor);
+      addBorderSegment(-outerLength / 2 + capW / 2, 0, capW, capH, outerWidth - capW * 2, capY, bed.copingColor);
+
+      // A dark soil floor fills the raised interior just below the rim. Leaf cups
+      // and blossoms keep their exact x/z layout, yaw, colours, sizes and shapes,
+      // and are lifted together so their bases sit on this soil floor.
+      soilItems.push({
+        matrix: vegetationMatrix(THREE, bed.x, groundY + soilTopY / 2, bed.z, bed.length - wallW * 2, soilTopY, bed.width - wallW * 2, bed.yaw),
+        color: new THREE.Color(bed.soilColor)
+      });
+
+      // Many small, low leaf cups instead of a few large green boulders. Each cup
+      // is 0.36-0.84 wide, 0.08-0.16 of leaf height, and carries a mixed-colour
+      // flower mini-cluster on its curved top.
+      var clumpCount = 11 + Math.floor(rng() * 5);
+      for (var li = 0; li < clumpCount; li++) {
+        var leafRx = 0.20 + rng() * 0.22;
+        var leafRz = 0.20 + rng() * 0.08;
+        var leafH = VEGETATION_CONFIG.leafMinHeight + rng() * (VEGETATION_CONFIG.leafMaxHeight - VEGETATION_CONFIG.leafMinHeight);
+        var leafLocalX = innerHalfX > leafRx ? -innerHalfX + leafRx + rng() * 2 * (innerHalfX - leafRx) : 0;
+        var leafLocalZ = innerHalfZ > leafRz ? -innerHalfZ + leafRz + rng() * 2 * (innerHalfZ - leafRz) : 0;
+        var leafColor = VEGETATION_PALETTE.bedLeaves[Math.floor(rng() * VEGETATION_PALETTE.bedLeaves.length)];
+        leafClusterItems.push({
+          // Align the elliptical cup with the bed frame so flower surface math
+          // matches the actual leaf geometry exactly.
+          matrix: vegetationMatrix(THREE, bedLocalX(leafLocalX, leafLocalZ), soilTopY, bedLocalZ(leafLocalX, leafLocalZ), leafRx, leafH, leafRz, bed.yaw),
+          color: new THREE.Color(leafColor)
+        });
+
+        // Every leaf cup gets at least two differently coloured tiny blossoms;
+        // no bare green clumps and no evenly spaced rows/grid.
+        addMiniFlowerCluster(bedLocalX(leafLocalX, leafLocalZ), bedLocalZ(leafLocalX, leafLocalZ), soilTopY, leafRx, leafRz, leafH, bed.yaw, 2 + Math.floor(rng() * 3), bed.flowerColors);
+      }
+    });
+
+    addVegetationInstances(THREE, group, 'vegetation:tree-trunks', trunkGeometry, trunkMaterial, trunkItems, true);
+    addVegetationInstances(THREE, group, 'vegetation:broadleaf-canopies', canopyGeometry, foliageMaterial, broadleafItems, true);
+    addVegetationInstances(THREE, group, 'vegetation:conifer-canopies', coniferGeometry, foliageMaterial, coniferItems, true);
+    addVegetationInstances(THREE, group, 'vegetation:shrubs', leafGeometry, foliageMaterial, shrubItems, true);
+    addVegetationInstances(THREE, group, 'vegetation:lawn-patches', lawnGeometry, lawnMaterial, lawnItems, false);
+    addVegetationInstances(THREE, group, 'vegetation:flower-bed-borders', unitBoxGeometry, bedBorderMaterial, borderItems, true);
+    addVegetationInstances(THREE, group, 'vegetation:flower-bed-soil', unitBoxGeometry, bedSoilMaterial, soilItems, false);
+    addVegetationInstances(THREE, group, 'vegetation:flower-bed-leaves', leafGeometry, foliageMaterial, leafClusterItems, true);
+    addVegetationInstances(THREE, group, 'vegetation:flowers', flowerGeometry, foliageMaterial, flowerItems, false);
+    addVegetationInstances(THREE, group, 'vegetation:flower-buds', coniferGeometry, foliageMaterial, flowerBudItems, false);
+
+    var broadleafCount = 0;
+    for (var ti = 0; ti < trees.length; ti++) {
+      if (trees[ti].species === 'broadleaf') broadleafCount++;
+    }
+    group.userData = {
+      kind: 'decorative-vegetation',
+      collision: false,
+      walkable: true,
+      counts: {
+        trees: trees.length,
+        broadleaf: broadleafCount,
+        conifer: trees.length - broadleafCount,
+        shrubs: shrubs.length,
+        lawns: lawns.length,
+        flowerBeds: beds.length,
+        flowerClusters: shrubs.length + leafClusterItems.length,
+        flowerBedBorderSegments: borderItems.length,
+        flowerBedWallSegments: beds.length * 4,
+        flowerBedCopingSegments: beds.length * 4,
+        flowerBedSoilPanels: soilItems.length,
+        flowerBedLeafClusters: leafClusterItems.length,
+        flowerHeads: flowerItems.length,
+        flowerBuds: flowerBudItems.length,
+        flowers: flowerItems.length + flowerBudItems.length,
+        instancedMeshes: group.children.length,
+        instances: trunkItems.length + broadleafItems.length + coniferItems.length + shrubItems.length + lawnItems.length + borderItems.length + soilItems.length + leafClusterItems.length + flowerItems.length + flowerBudItems.length
+      }
+    };
+
+    return group;
+  }
+
   function createScene(options) {
     var THREE = global.THREE;
     if (!THREE) throw new Error('Three.js 未加载：找不到全局 THREE，请检查 lib/three.min.js。');
@@ -2565,6 +3254,10 @@
     });
     scene.add(buildingGroup);
 
+    // ---- M4-5: decorative low-poly greenery (no collision entries are registered) ----
+    var vegetationGroup = buildVegetationGroup(THREE, data);
+    scene.add(vegetationGroup);
+
     // ---- Five fixed chest placeholders (coordinates read from data.chests; never generated at runtime) ----
     var chestGroup = new THREE.Group();
     chestGroup.name = 'ChestPlaceholders';
@@ -2738,6 +3431,7 @@
         waters: waterGroup,
         fields: fieldGroup,
         plazas: plazaGroup,
+        vegetation: vegetationGroup,
         chests: chestGroup,
         labels: labelGroup
       }),
