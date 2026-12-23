@@ -1,6 +1,6 @@
 # 校园寻宝：星图谜踪
 
-一个用 **Three.js r128** 制作的纯静态 3D 校园寻宝解谜游戏：在程序化低模校园中探索，向校园里的引路人打听线索，找到五只宝箱，解开五道谜题，集齐五角星图。
+一个用 **Three.js r128** 制作的纯静态 3D 校园寻宝解谜游戏：在程序化低模校园中探索，向校园里的引路人打听线索，找到五只宝箱，解开五道谜题，集齐五角星图。核心游戏无需后端即可完整游玩；可选的本地 FastAPI 推理后端会在通关结算时给出 AI 评估。
 
 [**在线试玩**](https://Wuyuhan212.github.io/ai-course-assignment/) · [仓库](https://github.com/Wuyuhan212/ai-course-assignment) · [M5-1 测试报告](docs/M5-1-test-report.md)
 
@@ -30,6 +30,7 @@
 
 - 由 `main` 分支通过 GitHub Actions 自动部署到 GitHub Pages，使用 HTTPS。
 - 首次进入后需要点击或按键一次才会播放背景音乐（浏览器自动播放策略）。
+- GitHub Pages 仅托管纯静态前端，**不能运行 Python 推理后端**；直接访问在线站点时，结算区会显示后端未启动的降级提示。AI 评估需按“AI 辅助评估”在本地启动后端演示，或自行另行部署后端。
 
 ## 操作说明
 
@@ -60,15 +61,16 @@
 - **氛围与反馈**：早晨 / 黄昏 / 夜晚三套时段与 1.2 秒平滑切换；夜晚宝箱光柱；开箱 3D 粒子与屏幕粒子反馈；开箱 / 通关音效（Web Audio 实时合成）。
 - **音频**：本地背景音乐循环播放（默认音量 25%，首次手势后启动）；静音、音量 ±5%、偏好持久化；打开剧情/谜题/奖励/结算时自动压低背景音乐。
 - **HUD 与适配**：星图收集进度、当前目标、操作提示条；弹窗焦点管理；重置进度按钮。
+- **AI 结算评估（M6-2，可选本地演示）**：仅在通关结算/Game Over 界面采集本局 8 项轻量行为特征，调用 `http://127.0.0.1:8000/predict` 并展示真实模型返回的评估、置信度、推理耗时与模型名；后端未启动、超时或请求失败时只显示降级提示，不伪造结果，也不阻塞重新开始。
 - **工程化**：无构建步骤、无运行时框架、无外部 CDN；GitHub Actions 自动部署；本地测试报告见 [docs/M5-1-test-report.md](docs/M5-1-test-report.md)。
 
 ## 技术栈
 
 - **本地 Three.js r128 的纯静态前端**：`lib/three.min.js` 为本地副本，页面通过经典 `<script>` 加载全局 `THREE`。
-- **HTML + CSS + 原生 JavaScript**：无打包器、无 `npm` 运行时依赖、无服务器端运行环境；所有脚本为同源静态文件，所有资源使用相对路径，可直接部署在 GitHub Pages 子路径 `/ai-course-assignment/` 下。
-- **程序化资源**：模型使用 Three.js 内置几何体组装；立面、道路、场地、水面等纹理使用 `CanvasTexture` 程序化绘制；植被与护栏使用 `InstancedMesh`；音效使用 Web Audio API 合成；唯一外部资源是本地 `assets/bgm.mp3`。
+- **HTML + CSS + 原生 JavaScript（前端）**：无打包器、无 `npm` 运行时依赖；前端本身无服务器端运行环境，核心游戏不依赖后端。所有脚本为同源静态文件，所有资源使用相对路径，可直接部署在 GitHub Pages 子路径 `/ai-course-assignment/` 下。
+- **程序化资源**：模型使用 Three.js 内置几何体组装；立面、道路、场地、水面等纹理使用 `CanvasTexture` 程序化绘制；植被与护栏使用 `InstancedMesh`；音效使用 Web Audio API 合成；前端唯一外部媒体资源是本地 `assets/bgm.mp3`，不加载外部 CDN 或联网资源。
 - **数据与渲染分离**：`data/campus.js`（校园布局、NPC 路径、宝箱、交互线索）、`data/puzzles.js`（5 道谜题、开场/结局剧情、答案、提示）。
-- **静态部署**：GitHub Actions + GitHub Pages（`.github/workflows/deploy-pages.yml`）。
+- **静态部署与本地推理**：GitHub Actions + GitHub Pages（`.github/workflows/deploy-pages.yml`）只发布静态前端；M6-2 的 FastAPI 后端在本机运行，加载 M6-1 用 scikit-learn 1.7.2 训练的真实 `ml/model.pkl`，按固定特征顺序推理并返回 `normal` / `stuck`、置信度、实测推理耗时与模型名。前端只在结算时用 `fetch` 调用本地 `/predict`，不会用 `fetch` 加载游戏数据或外部资源。
 - **测试环境**：Chrome 141 headless（CDP 自动化）、Node.js 24（测试脚本只在本机运行，不提交仓库）。M5-1 回归结果：功能 50/50 PASS、性能/稳定性 15/15 PASS，平均约 60 FPS。
 
 ## 目录结构
@@ -76,12 +78,16 @@
 ```text
 .
 ├── index.html                      # 页面入口、内联样式与核心脚本加载
+├── backend/
+│   ├── app.py                      # M6-2 FastAPI：加载真实模型，提供 /health、/predict 与本地 CORS
+│   └── requirements.txt            # 后端推理依赖（FastAPI、Uvicorn、NumPy、scikit-learn）
 ├── lib/
 │   ├── three.min.js                # Three.js r128 本地库（原样保留，含 MIT 许可声明）
 │   └── .gitkeep
 ├── data/
 │   ├── campus.js                   # 校园布局、道路/水系/广场、NPC 路径、5 个宝箱
-│   └── puzzles.js                  # 5 道谜题、答案、提示、开场/结局剧情
+│   ├── puzzles.js                  # 5 道谜题、答案、提示、开场/结局剧情
+│   └── simulated_logs.csv          # M6-1 带噪声模拟日志（仅供流程验证，不代表真实玩家）
 ├── src/
 │   ├── main.js                     # 引导、模块注册、渲染循环、resize/后台暂停
 │   ├── scene.js                    # 3D 场景：建筑、场地、水系、道路、植被、标签
@@ -91,13 +97,19 @@
 │   ├── daynight.js                 # 早晨/黄昏/夜晚时段与平滑切换
 │   ├── npc.js                      # 5 名 NPC 的巡逻、避让与交互数据
 │   ├── treasure.js                 # 宝箱实体、夜间光柱、开箱粒子
-│   └── ui.js                       # HUD、开场、对话、谜题、奖励、结算、音频、存档
+│   └── ui.js                       # HUD、剧情/谜题/结算、音频、存档与 M6-2 轻量特征/结算评估
 ├── assets/
 │   ├── campus-map.png              # 校园平面参考图（布局提炼用，不在运行时加载/贴地）
 │   └── bgm.mp3                     # 背景音乐
+├── ml/
+│   ├── generate_logs.py            # M6-1 可复现模拟日志生成脚本（固定随机种子）
+│   ├── train_models.py             # M6-1 多模型训练、对比、导出最佳模型
+│   ├── requirements.txt            # 数据生成/训练依赖（torch 可选）
+│   └── model.pkl                   # M6-1 训练好的真实模型（逻辑回归 Pipeline，后端直接加载）
 ├── docs/
 │   ├── M5-1-test-report.md         # M5-1 功能回归与性能测试报告
-│   └── game-screenshot.png         # 实际运行截图
+│   ├── game-screenshot.png         # 实际运行截图
+│   └── ml/                         # M6-1 训练评估报告、指标与图表
 ├── .github/workflows/deploy-pages.yml  # GitHub Pages 自动部署工作流
 └── README.md
 ```
@@ -124,6 +136,74 @@ python -m http.server 8080
 
 首次进入后先点击画面或按任意键，背景音乐才会开始播放。要跳过开场可直接点击「跳过开场」。
 
+## AI 辅助评估（M6-2，本地演示）
+
+> **模拟数据声明**：`data/simulated_logs.csv` 是 M6-1 生成的带噪声模拟日志，仅用于课程流程验证与模型对比，**不代表真实玩家分布，也不应作为真实学情或能力判断依据**。`ml/model.pkl` 与 `docs/ml/` 中的模型、指标、图表和对比报告都来自这份模拟数据。
+
+游戏核心玩法不依赖后端。只有进入通关结算 / Game Over 时，前端才会向 `http://127.0.0.1:8000/predict` 发起一次 `fetch` 请求，并展示后端真实模型返回的“本局评估：normal/stuck，置信度，推理耗时，模型名”。后端未启动、超时、请求失败或返回无效时，结算区只显示降级提示，不伪造结果，也不会阻塞重新开始。这是本次接入新增的唯一业务 `fetch` 调用，只用于发送本局特征，不用于加载游戏数据或外部资源。
+
+### 环境依赖
+
+- **前端**：支持 WebGL 的桌面 Chrome / Edge，无需构建步骤，也无需 Node.js 运行时依赖。
+- **数据生成 / 训练（M6-1）**：Python 3.10+；在仓库根目录执行 `python -m pip install -r ml/requirements.txt`。其中 `torch>=2.0` 为可选依赖，未安装时会自动跳过 PyTorch MLP。M6-1 原始训练环境为 Python 3.10.22、NumPy 2.2.6、pandas 2.3.3、scikit-learn 1.7.2、matplotlib 3.10.9。
+- **本地推理后端（M6-2）**：Python 3.10+；在仓库根目录执行 `python -m pip install -r backend/requirements.txt`（FastAPI、Uvicorn、NumPy、scikit-learn 1.7.2；固定 scikit-learn 版本以兼容 `ml/model.pkl`）。建议新建虚拟环境后分别安装，勿提交 `venv/`、`.venv/` 或 `__pycache__/`。
+
+### 1. 生成模拟数据与训练模型（可选复现 M6-1）
+
+仓库已包含 M6-1 的生成结果、训练产物和真实模型 `ml/model.pkl`，直接做 M6-2 演示可跳过本步骤。需要从零复现时，在仓库根目录运行：
+
+```bash
+python -m pip install -r ml/requirements.txt
+python ml/generate_logs.py
+python ml/train_models.py
+```
+
+`generate_logs.py` 使用固定随机种子（默认 42）生成 900 条带噪声模拟日志并写入 `data/simulated_logs.csv`；`train_models.py` 训练和比较逻辑回归、随机森林、sklearn MLP（以及可选的 PyTorch MLP），按验证集 F1 导出最佳 `ml/model.pkl` 与 `docs/ml/` 报告、指标和图表。重新运行会覆盖这些生成文件；只做后端演示时不必重跑，更不要手改 `ml/model.pkl`。
+
+### 2. 启动本地推理后端
+
+在仓库根目录启动（默认只监听本机回环地址）：
+
+```bash
+python -m uvicorn backend.app:app --host 127.0.0.1 --port 8000
+```
+
+等价命令：`uvicorn backend.app:app --host 127.0.0.1 --port 8000`。启动时会从 `ml/model.pkl` 加载真实模型、校验特征顺序和类别；模型缺失或格式不符会直接报错，不会退回伪造结果。后端开启本地 CORS（`allow_origins=["*"]`），允许本地静态前端或 `file://` 演示页访问。接口：
+
+- `GET /health`：返回 `status`（`ok`）、`model` 与固定 `features` 顺序。
+- `POST /predict`：请求体是包含下列 8 个字段的 JSON 对象（字段顺序不限，后端按固定顺序送入模型，多余字段或负数等非法值返回 422）；成功返回 `{"prediction":"normal|stuck","confidence":0.0~1.0,"latency_ms":数值,"model":"logistic_regression"}`。`confidence` 是预测类别的模型概率，`latency_ms` 是本次模型预处理与推理的实测耗时，`model` 来自模型包中的最佳模型名。
+
+| 字段 | 前端轻量采集口径 |
+| --- | --- |
+| `time_spent` | 当前一局累计用时（秒），复用现有游戏计时。 |
+| `wrong_answers` | 本局错误提交次数，复用现有作答次数与已开箱数计算。 |
+| `npc_talks` | 本次页面会话中本局成功打开 NPC 对话的次数（重复交谈也计数，重开后清零）。 |
+| `move_distance` | 按帧累计的玩家水平位置位移（世界单位，估算实际移动距离；重开后清零）。 |
+| `chests_opened` | 本局已打开的宝箱数，复用现有收集进度。 |
+| `restarts` | 本次页面会话内触发“重新开始 / 重置进度”的累计次数（刷新页面清零）。 |
+| `hints_used` | 本局成功展开的两级谜题提示次数（重开后清零）。 |
+| `completed` | 进入通关结算时复用完成状态记为 `1`；未完成时为 `0`。 |
+
+特征计数只保存在内存中，**不写入或改动既有 `localStorage` 存档**；刷新后原存档仍只恢复原有的进度、用时与作答次数，其余过程计数从零重新统计。原有的键鼠输入、相机、碰撞、谜题、宝箱、NPC、昼夜、光柱粒子与音频逻辑均未被改写。
+
+健康检查与一次真实推理示例（在另一个终端执行）：
+
+```bash
+curl -s http://127.0.0.1:8000/health
+curl -s -X POST http://127.0.0.1:8000/predict \
+  -H "Content-Type: application/json" \
+  -d '{"time_spent":480,"wrong_answers":1,"npc_talks":4,"move_distance":860,"chests_opened":5,"restarts":0,"hints_used":1,"completed":1}'
+```
+
+### 3. 本地完整演示步骤
+
+1. 在仓库根目录打开终端 A，安装后端依赖并启动后端：`python -m pip install -r backend/requirements.txt`，然后执行 `python -m uvicorn backend.app:app --host 127.0.0.1 --port 8000`，确认 `http://127.0.0.1:8000/health` 返回 `status: ok`。
+2. 在仓库根目录打开终端 B，启动静态前端：`python -m http.server 8080`，用桌面 Chrome / Edge 打开 <http://127.0.0.1:8080/>。
+3. 使用键盘和鼠标完成游戏。集齐 5/5 进入通关结算 / Game Over 后，结算卡片区域先显示“正在请求本局评估…”，随后显示真实模型的本局评估、置信度、推理耗时和模型名；同时可在后端终端看到 `POST /predict` 请求。
+4. 验证降级：停止后端（或不开后端）后重新进入结算页，结算区显示“本局评估暂不可用”的提示，不显示预测值；点击“重新开始”或按 `R` 仍可正常重开。
+
+**GitHub Pages 限制**：Pages 只能托管纯静态文件，无法在该环境运行 Python / FastAPI 后端，也不会自动启动 `127.0.0.1:8000`。直接访问在线试玩站点完成游戏时，结算区会显示后端不可用降级提示；要展示真实模型评估，必须按上面步骤在本地启动后端演示，或另行将后端部署到可访问的服务器并在前端调整 API 地址（本次交付仅面向本地演示）。
+
 ## 部署到 GitHub Pages
 
 仓库已包含工作流 [`.github/workflows/deploy-pages.yml`](.github/workflows/deploy-pages.yml)：当 `main` 有新提交或手动触发（Actions → Deploy static site to GitHub Pages → Run workflow）时，自动检出仓库、上传根目录静态文件并部署到 Pages。
@@ -138,8 +218,9 @@ python -m http.server 8080
 部署要点：
 
 - 工作流从 `main` 自动部署，站点根目录为仓库根目录（`index.html` 所在目录）；`main` 最新提交与部署内容一致。
-- 所有脚本、样式、图片与音频都使用相对路径，可部署在 `/ai-course-assignment/` 子路径下；不依赖后端、数据库或外部 CDN。
-- 站点只包含仓库中已跟踪的静态文件，不包含 `refs/`、`_review_tmp/`、`node_modules` 等本地文件或缓存。
+- 所有前端脚本、样式、图片与音频都使用相对路径，可部署在 `/ai-course-assignment/` 子路径下；核心游戏不依赖后端、数据库或外部 CDN。
+- 工作流只发布仓库中已跟踪的静态前端文件，**不运行、也不包含 Python 后端**；GitHub Pages 在线站点无法提供 FastAPI 推理，结算时会显示降级提示。本地启动后端演示的步骤见上文“AI 辅助评估（M6-2，本地演示）”。
+- 站点不包含 `refs/`、`_review_tmp/`、`node_modules`、`venv/`、`__pycache__` 等本地文件或缓存。
 - Fork 后部署：在 fork 仓库中同样启用 Pages（Source = GitHub Actions），并修改 README 中的在线地址即可；无需修改任何资源路径。
 
 ## 素材、地图与版权署名
@@ -160,6 +241,7 @@ python -m http.server 8080
 5. **示意精度**：校园建筑、水系、道路为按参考地图人工提炼的程序化灰盒/低模示意，不是测绘级精度，也没有覆盖校园全部设施。
 6. **未实现的可选扩展**：四季主题（Issue #15）、小地图与部分视觉扩展（Issue #16）等早期规划项未纳入最终实现；当前版本聚焦于 5 个宝箱/谜题、NPC 线索与昼夜氛围。
 7. **BGM 授权**：见“素材、地图与版权署名”，公开传播前需确认背景音乐许可。
+8. **AI 评估需要本地后端**：M6-2 的推理后端仅用于本地演示，GitHub Pages 纯静态托管无法运行 Python；未启动或无法访问 `http://127.0.0.1:8000` 时，结算区只显示降级提示，不影响游戏重开。模拟日志与模型输出仅用于流程验证，不代表真实玩家分布。
 
 ## 验证记录
 
